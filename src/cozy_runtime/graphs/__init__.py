@@ -3295,7 +3295,11 @@ def _build(
 
     retained = residency.kept_ranges()
 
+    captured = False
+
     def step() -> None:
+        nonlocal captured
+        captured = True
         try:
             statics.extend(_static(torch, v) if isinstance(v, _Leaf) else None for v in layout)
             sargs, skwargs = _arguments(torch, spec, layout, statics)
@@ -3316,20 +3320,26 @@ def _build(
             raise
 
     def discard() -> None:
+        nonlocal captured
         statics.clear()
         outputs.clear()
         observed.clear()
         reads.clear()
         state.restore()
-        _check_capture_escaped(module, pool, owner.device)
+        if captured:
+            captured = False
+            _check_capture_escaped(module, pool, owner.device)
 
     def on_retry() -> None:
+        nonlocal captured
         statics.clear()
         outputs.clear()
         observed.clear()
         reads.clear()
         state.revert()
-        _check_capture_escaped(module, pool, owner.device)
+        if captured:
+            captured = False
+            _check_capture_escaped(module, pool, owner.device)
 
     _as_written()
     host = _hosted(torch, recorder, module)
@@ -3646,37 +3656,48 @@ def _shallow(
         )
     if isinstance(value, range):
         return (range, value.start, value.stop, value.step)
+    at = id(value)
+    if at in seen:
+        raise _Unkeyed(f"a cyclic {type(value).__name__}")
     if isinstance(value, functools.partial):
-        return (
-            "partial",
-            _shallow(torch, value.func, depth + 1, room, seen),
-            tuple(_shallow(torch, a, depth + 1, room, seen) for a in value.args),
-            tuple(
-                (k, _shallow(torch, v, depth + 1, room, seen))
-                for k, v in sorted(value.keywords.items())
-            ),
-        )
+        seen.add(at)
+        try:
+            return (
+                "partial",
+                _shallow(torch, value.func, depth + 1, room, seen),
+                tuple(_shallow(torch, a, depth + 1, room, seen) for a in value.args),
+                tuple(
+                    (k, _shallow(torch, v, depth + 1, room, seen))
+                    for k, v in sorted(value.keywords.items())
+                ),
+            )
+        finally:
+            seen.discard(at)
     function = getattr(value, "__func__", value)
     code = getattr(function, "__code__", None)
     if code is not None:
         cells = getattr(function, "__closure__", None) or ()
         to = getattr(value, "__self__", None)
-        bound: object = None
-        if to is not None:
-            # The object it is bound to by what it is; one with no number of its own (a slotted
-            # object), by its fields.
-            its = _same(to)
-            bound = its if its is not None else _shallow(torch, to, depth + 1, room, seen)
-        return (
-            "function",
-            _one(code),
-            bound,
-            tuple(
-                _shallow(torch, c.cell_contents, depth + 1, room, seen)
-                for c in cells
-                if _filled(c)
-            ),
-        )
+        seen.add(at)
+        try:
+            bound: object = None
+            if to is not None:
+                # The object it is bound to by what it is; one with no number of its own (a slotted
+                # object), by its fields.
+                its = _same(to)
+                bound = its if its is not None else _shallow(torch, to, depth + 1, room, seen)
+            return (
+                "function",
+                _one(code),
+                bound,
+                tuple(
+                    _shallow(torch, c.cell_contents, depth + 1, room, seen)
+                    for c in cells
+                    if _filled(c)
+                ),
+            )
+        finally:
+            seen.discard(at)
     owner = getattr(value, "__self__", None)
     named = getattr(value, "__name__", None)
     if owner is not None and isinstance(named, str) and callable(value):
@@ -3689,9 +3710,6 @@ def _shallow(
         )
     if isinstance(value, set | frozenset):
         return (type(value), _one(value), len(value))
-    at = id(value)
-    if at in seen:
-        raise _Unkeyed(f"a cyclic {type(value).__name__}")
     if isinstance(value, list | tuple | dict):
         if depth > 1 or len(value) > _SHALLOW_ITEMS:
             _spend(room, len(value), value)
@@ -3704,11 +3722,20 @@ def _shallow(
             )
         finally:
             seen.discard(at)
-    fields = getattr(value, "__dict__", None)
-    if fields is None:
-        slots = getattr(type(value), "__slots__", ())
-        slots = (slots,) if isinstance(slots, str) else slots
-        fields = {n: getattr(value, n) for n in slots if hasattr(value, n)}
+    raw = getattr(value, "__dict__", None)
+    fields: dict[str, object] = dict(raw) if raw else {}
+    for cls in type(value).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            attr = (
+                f"_{cls.__name__.lstrip('_')}{slot}"
+                if slot.startswith("__") and not slot.endswith("__")
+                else slot
+            )
+            if attr not in fields and hasattr(value, attr):
+                fields[attr] = getattr(value, attr)
     if not fields:  # nothing to read: what it is
         return (type(value), _one(value))
     if depth > 1 or len(fields) > _SHALLOW_ITEMS:
