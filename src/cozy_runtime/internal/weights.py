@@ -488,22 +488,26 @@ class Backend:
             arming = bakes.ahead()
             if not arming and not bakes.merges():
                 continue
-            how = "eager" if group else lora_bake.served(torch, bakes.gpu)
+            how: lora_bake.How = "eager" if group else lora_bake.served(torch, bakes.gpu)
             try:
                 context = contextvars.copy_context()
-                facts: dict[str, object] = context.run(self._merge, bakes, model, arming)
+                facts: dict[str, object] = context.run(self._merge, bakes, model, arming, how)
             except Exception as exc:  # its request merges what this didn't, as before
-                facts = {"error": f"{type(exc).__name__}: {exc}"[:300]}
-            merged.append({"component": name, "how": how, "armed": len(arming), **facts})
+                facts = {"how": how, "error": f"{type(exc).__name__}: {exc}"[:300]}
+            merged.append({"component": name, "armed": len(arming), **facts})
         return merged
 
     def _merge(
-        self, bakes: _Bakes, model: Model, arming: dict[LoRASource, Factors]
+        self,
+        bakes: _Bakes,
+        model: Model,
+        arming: dict[LoRASource, Factors],
+        how: lora_bake.How,
     ) -> dict[str, object]:
         """`model`'s merge, in a context of its own: its fill choice and arming are this thread's
         alone. The overlay's factors are held for it whole, one read, as each block's bake reads
         them."""
-        bakes.choose("bake")
+        bakes.choose("bake", how=how)
         _AHEAD.set(arming)
         overlays = {owned[0] for f in arming.values() if (owned := self._owner(f)) is not None}
         with ExitStack() as held:
@@ -511,7 +515,7 @@ class Backend:
                 binding = overlay.retain(("",))
                 held.callback(binding.close)
                 held.enter_context(binding.prepare())
-            return self.memory.fill_each(model)
+            return {"how": bakes.how, **self.memory.fill_each(model)}
 
     def _route(self, key: str) -> str:
         return str(self.selected[key].provider.route)
@@ -1039,7 +1043,7 @@ class _Bakes:
         if self.bakes:
             self.choose("bake")  # A lazily constructed model's first attempt uses the default.
 
-    def choose(self, strategy: lora_bake.Strategy) -> None:
+    def choose(self, strategy: lora_bake.Strategy, *, how: lora_bake.How | None = None) -> None:
         """Choose the attempt's serving recipe once, before its first component scope."""
         if not self.bakes:
             return
@@ -1050,10 +1054,12 @@ class _Bakes:
         group = (
             self.torch.distributed.is_initialized() and self.torch.distributed.get_world_size() > 1
         )
-        how: lora_bake.How | None = (
-            "eager" if gpu is None or group else lora_bake.serving(self.torch, gpu)
+        chosen: lora_bake.How | None = (
+            how
+            if how is not None
+            else ("eager" if gpu is None or group else lora_bake.serving(self.torch, gpu))
         )
-        self._choice.set((strategy if how is not None else "per_step", how))
+        self._choice.set((strategy if chosen is not None else "per_step", chosen))
 
     @property
     def serving(self) -> lora_bake.Strategy:

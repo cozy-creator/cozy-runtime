@@ -3254,10 +3254,7 @@ class Retained:
         region = varena.Retained(memory._device_native(), memory._tier(), end)
         # None (a newer TensorFS's): the card had no room, so it went to its host copy and its
         # first use fills it from there.
-        written = cast(
-            "varena.Use | None",
-            region.write(memory._cuda_stream().cuda_stream, parts, spill=self.spill),
-        )
+        written = region.write(memory._cuda_stream().cuda_stream, parts, spill=self.spill)
         ptr = int(getattr(region, "ptr", 0)) if written is None else written.tensor.data_ptr()
         del dense, written
         kept = _Kept(memory, region, views, ptr, end)
