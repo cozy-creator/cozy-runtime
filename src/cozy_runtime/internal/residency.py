@@ -2961,7 +2961,7 @@ class Memory:
         # An idle period's work is no request to the core: what it records is a guess, taken from
         # free room only (pool_reserve), and peers order it among the idle.
         if self.cuda and not idle:
-            varena.request_boundary(self.device.index or 0, begin=True, work=work)
+            varena.request_boundary(self.device.index or 0, begin=True, work=work or None)
         try:
             yield request
         finally:
@@ -2997,7 +2997,7 @@ class Memory:
                         varena.request_boundary(
                             self.device.index or 0,
                             begin=False,
-                            work=work,
+                            work=work or None,
                             completed=request.completed,
                         )
                         if request.ended is not None and self.native is not None:
