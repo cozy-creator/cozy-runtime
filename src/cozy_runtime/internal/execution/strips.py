@@ -150,7 +150,15 @@ def _block(module: nn.Module) -> Block | None:
                 return None
             scale *= int(first)
         elif isinstance(
-            sub, nn.ZeroPad2d | nn.ConstantPad2d | nn.ReflectionPad2d | nn.ReplicationPad2d
+            sub,
+            nn.ZeroPad2d
+            | nn.ZeroPad3d
+            | nn.ConstantPad2d
+            | nn.ConstantPad3d
+            | nn.ReflectionPad2d
+            | nn.ReflectionPad3d
+            | nn.ReplicationPad2d
+            | nn.ReplicationPad3d,
         ):
             return None  # an asymmetric pad ahead of a strided conv: the encoder's downsample
     composite = any(sub is not module and _candidate(sub) is not None for sub in module.modules())
@@ -261,34 +269,37 @@ def _seen(module: nn.Module) -> _Seen:
     return seen
 
 
-def _state(module: nn.Module) -> dict[str, Tensor]:
-    """The tensors `module` keeps as its own attributes: not its parameters or buffers, nor the
-    Runtime's `_cozy_*` marks."""
-    return {
-        k: v for k, v in vars(module).items() if isinstance(v, Tensor) and not k.startswith("_cozy")
-    }
+type _Held = dict[tuple[int, str], tuple[nn.Module, object, object, bool]]
 
 
-type _Held = dict[tuple[int, str], tuple[nn.Module, object, object]]
+def _state(module: nn.Module) -> list[str]:
+    """The non-torch, non-`_cozy*` attributes on `module` or any module under it that are or
+    directly hold tensors."""
+    return [name for (_, name), (_, _, _, holds) in _held(module).items() if holds]
 
 
 def _held(module: nn.Module) -> _Held:
-    """What `module` and every module under it keep as plain attributes that are or hold tensors
-    (not parameters, buffers or children, nor the Runtime's `_cozy_*` marks): each one's value
-    and, for a list or dict, a copy of its items now."""
+    """What `module` and every module under it keep as plain attributes (not parameters, buffers
+    or children, nor the Runtime's `_cozy_*` marks): each one's value, a shallow copy for lists
+    and dicts, and whether it is or directly holds a tensor."""
     out: _Held = {}
     for m in module.modules():
         for k, v in vars(m).items():
             if k in _TORCH or k.startswith("_cozy"):
                 continue
-            if isinstance(v, list | tuple):
-                if any(isinstance(item, Tensor) for item in v):
-                    out[(id(m), k)] = (m, v, list(v))
+            if isinstance(v, list):
+                out[(id(m), k)] = (m, v, list(v), any(isinstance(item, Tensor) for item in v))
             elif isinstance(v, dict):
-                if any(isinstance(item, Tensor) for item in v.values()):
-                    out[(id(m), k)] = (m, v, dict(v))
-            elif isinstance(v, Tensor):
-                out[(id(m), k)] = (m, v, None)
+                out[(id(m), k)] = (
+                    m,
+                    v,
+                    dict(v),
+                    any(isinstance(item, Tensor) for item in v.values()),
+                )
+            elif isinstance(v, tuple):
+                out[(id(m), k)] = (m, v, None, any(isinstance(item, Tensor) for item in v))
+            else:
+                out[(id(m), k)] = (m, v, None, isinstance(v, Tensor))
     return out
 
 
@@ -301,11 +312,13 @@ def _same(a: object, b: object) -> bool:
 
 
 def _kept(before: _Held, module: nn.Module) -> list[str]:
-    """The attributes a call of `module` set, rebound or changed in place under it since
-    `before` (its own or any module's below it), each put back as it was."""
+    """The tensor-holding attributes a call of `module` set, rebound or changed in place under it
+    since `before` (its own or any module's below it), each put back as it was."""
     after, changed = _held(module), []
     for key in before.keys() | after.keys():
         then, now = before.get(key), after.get(key)
+        if not ((then is not None and then[3]) or (now is not None and now[3])):
+            continue
         if then is not None and now is not None and then[1] is now[1] and _same(then[2], now[2]):
             continue
         held = then if then is not None else now
@@ -667,7 +680,7 @@ class _Call:
             # its neighbour (a halo short by one) is off by that neighbour's share of it
             size = expected.float().abs()
             gap = (expected.float() - got.float()).abs() / (size + size.mean())
-            worst = max(worst, float(gap.max().nan_to_num(float("inf"))))
+            worst = max(worst, float(gap.max().nan_to_num(nan=float("inf"), posinf=float("inf"))))
         eps = torch.finfo(x.dtype).eps if x.dtype.is_floating_point else 0.0
         if x.dtype == torch.float32 and torch.backends.cudnn.allow_tf32:
             eps = 2.0**-10  # a float32 conv computes in TF32's 10 bits
