@@ -311,15 +311,14 @@ wheels = [
 
 [[package]]
 name = "cozy-runtime"
-version = "0.49.0.dev0"
+version = "0.49.0"
 source = { editable = "." }
 dependencies = [
     { name = "msgspec" },
     { name = "numpy" },
     { name = "packaging" },
     { name = "pillow" },
-    { name = "tensorfs", version = "0.27.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'linux'" },
-    { name = "tensorfs", version = "0.28.0.dev3591+gafd02923", source = { url = "https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.28.0/tensorfs-0.28.0.dev3591+gafd02923-cp311-abi3-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "tensorfs" },
 ]
 
 [package.optional-dependencies]
@@ -339,8 +338,7 @@ media = [
     { name = "av" },
 ]
 model-execution = [
-    { name = "tensorfs", version = "0.27.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'linux'" },
-    { name = "tensorfs", version = "0.28.0.dev3591+gafd02923", source = { url = "https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.28.0/tensorfs-0.28.0.dev3591+gafd02923-cp311-abi3-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "tensorfs" },
 ]
 
 [package.dev-dependencies]
@@ -368,10 +366,8 @@ requires-dist = [
     { name = "packaging", specifier = ">=24" },
     { name = "peft", marker = "extra == 'adapters'", specifier = ">=0.20,<0.21" },
     { name = "pillow", specifier = ">=12" },
-    { name = "tensorfs", marker = "platform_machine != 'x86_64' or sys_platform != 'linux'", specifier = ">=0.27.0,<0.29" },
-    { name = "tensorfs", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.28.0/tensorfs-0.28.0.dev3591+gafd02923-cp311-abi3-manylinux_2_28_x86_64.whl" },
-    { name = "tensorfs", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'model-execution'", url = "https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.28.0/tensorfs-0.28.0.dev3591+gafd02923-cp311-abi3-manylinux_2_28_x86_64.whl" },
-    { name = "tensorfs", marker = "(platform_machine != 'x86_64' and extra == 'model-execution') or (sys_platform != 'linux' and extra == 'model-execution')", specifier = ">=0.27.0,<0.29" },
+    { name = "tensorfs", specifier = ">=0.28.0,<0.29" },
+    { name = "tensorfs", marker = "extra == 'model-execution'", specifier = ">=0.28.0,<0.29" },
     { name = "tokenizers", marker = "extra == 'adapters'", specifier = ">=0.23.1" },
     { name = "torch", marker = "extra == 'adapters'", specifier = ">=2.15" },
     { name = "torch", marker = "extra == 'derive'", specifier = ">=2.15" },
@@ -1548,31 +1544,15 @@ wheels = [
 
 [[package]]
 name = "tensorfs"
-version = "0.27.0"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "(python_full_version >= '3.15' and platform_machine != 'x86_64') or (python_full_version >= '3.15' and sys_platform != 'linux')",
-    "(python_full_version < '3.15' and platform_machine != 'x86_64') or (python_full_version < '3.15' and sys_platform != 'linux')",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b0/77/351bed4c5ab702c668e2233432dc5fb0744775cdedc9d8ec32efccf49f3f/tensorfs-0.27.0.tar.gz", hash = "sha256:41646f657ddf6345152f36bba5a07c3c67e73ff4af93e99943fbff40b8005165", size = 3253582, upload-time = "2026-11-19T10:59:03.234Z" }
+version = "0.28.0"
+source = { registry = "https://github.com/cozy-creator/cozy-creator/releases/expanded_assets/tensorfs-v0.28.0" }
+sdist = { url = "https://github.com/cozy-creator/cozy-creator/releases/download/tensorfs-v0.28.0/tensorfs-0.28.0.tar.gz" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/91/4a/1d470ece5712d40e93cd6ec444ad7307fb46a76017d6d33722ed7a851b73/tensorfs-0.27.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:1e2cf0531ee7cfe09fa5cbe9aa776fc8cde37662de223cae80df424e8a05b67c", size = 15967483, upload-time = "2026-11-19T10:58:51.957Z" },
-    { url = "https://files.pythonhosted.org/packages/b8/23/ed31f95dc11935e44c9170cff7da497397c8f3c8aa8683843465b67ef60d/tensorfs-0.27.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:2ce7378aa93e200f601e370e711de0245b630f6ab115389d250a18ea1e92f698", size = 21051495, upload-time = "2026-11-19T10:58:54.206Z" },
-    { url = "https://files.pythonhosted.org/packages/74/5d/e0630cd5565c46d8d6aaa2dbf6ab73b8123459ceb97a73abcdb461e6f750/tensorfs-0.27.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:91bc4f5b6819bd93ebb4c0cbc4b4f7546997e2a37758184e15e844f9c756f2df", size = 22494254, upload-time = "2026-11-19T10:58:56.466Z" },
-    { url = "https://files.pythonhosted.org/packages/af/e5/8f6e25137244a1bd518ffa123944985f918a5a17711dd242fed7392d3bed/tensorfs-0.27.0-cp311-abi3-win_amd64.whl", hash = "sha256:1e34c071b4e179cb895c9c554b82a9889032657e36695e2ea562f79dac1052ed", size = 19126327, upload-time = "2026-11-19T10:58:58.872Z" },
-    { url = "https://files.pythonhosted.org/packages/7c/30/147eab66136512ca5079e7a1aa7d1032c18210a6803d6e628ec87f52fd04/tensorfs-0.27.0-cp311-abi3-win_arm64.whl", hash = "sha256:9248a255a22313018e53da3ed4b9026686171c8ebc460fba8e7e072c780265d1", size = 15672489, upload-time = "2026-11-19T10:59:01.23Z" },
-]
-
-[[package]]
-name = "tensorfs"
-version = "0.28.0.dev3591+gafd02923"
-source = { url = "https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.28.0/tensorfs-0.28.0.dev3591+gafd02923-cp311-abi3-manylinux_2_28_x86_64.whl" }
-resolution-markers = [
-    "python_full_version >= '3.15' and platform_machine == 'x86_64' and sys_platform == 'linux'",
-    "python_full_version < '3.15' and platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
-wheels = [
-    { url = "https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.28.0/tensorfs-0.28.0.dev3591+gafd02923-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:b33b697daec2b9af5ae0a73a0fdfc6b724c9fd63803459fbf9869c9fe026c4af" },
+    { url = "https://github.com/cozy-creator/cozy-creator/releases/download/tensorfs-v0.28.0/tensorfs-0.28.0-cp311-abi3-manylinux_2_28_aarch64.whl" },
+    { url = "https://github.com/cozy-creator/cozy-creator/releases/download/tensorfs-v0.28.0/tensorfs-0.28.0-cp311-abi3-manylinux_2_28_x86_64.whl" },
+    { url = "https://github.com/cozy-creator/cozy-creator/releases/download/tensorfs-v0.28.0/tensorfs-0.28.0-cp311-abi3-macosx_11_0_arm64.whl" },
+    { url = "https://github.com/cozy-creator/cozy-creator/releases/download/tensorfs-v0.28.0/tensorfs-0.28.0-cp311-abi3-win_amd64.whl" },
+    { url = "https://github.com/cozy-creator/cozy-creator/releases/download/tensorfs-v0.28.0/tensorfs-0.28.0-cp311-abi3-win_arm64.whl" },
 ]
 
 [[package]]
