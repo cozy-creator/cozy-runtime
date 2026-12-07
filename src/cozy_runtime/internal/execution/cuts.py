@@ -7,7 +7,8 @@ The results stay on the device, at the level native selection takes from each ca
 
 Call cuts: Diffusers' FFNs, and any module shaped as one (`_ffn_like`), by token, a Runtime-fused
 block's gated MLP by token (`gated`), its channel RMS norms by rows, what Diffusers' attention
-processors run before dispatch (their q/k RMS norms by rows, their RoPE by sequence rows: `rope`),
+processors run before dispatch (their q/k RMS norms by rows, and what they call on q/k, their RoPE,
+by sequence rows where a call proves row-local: `rows`),
 attention by head groups then query rows, a Transformers vision tower by pictures, a package's
 `split` by windows.
 """
@@ -18,12 +19,15 @@ import functools
 import inspect
 import math
 import sys
+import time
+import types
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from typing import Protocol, cast
 
 import torch
 from torch import Tensor, nn
+from torch.utils._pytree import tree_leaves
 
 import cozy_runtime.internal.execution.catch as catch
 import cozy_runtime.internal.execution.pinned as pinned
@@ -31,7 +35,7 @@ import cozy_runtime.internal.execution.sizing as sizing
 from cozy_runtime.author._errors import is_capacity, unwind
 from cozy_runtime.internal.encoding.leaves import NVFP4
 from cozy_runtime.internal.execution.sizing import levelled, levels, pieces
-from cozy_runtime.internal.residency import Request
+from cozy_runtime.internal.residency import Request, SplitProbe
 
 type Band = Callable[[int, int], Tensor]
 
@@ -53,17 +57,17 @@ _FFN = frozenset({"FeedForward", "GELU", "GEGLU", "SwiGLU", "ApproximateGELU", "
 def install(module: nn.Module) -> int:
     """Call cuts under `module`: token pieces for Diffusers' FFNs and their activation
     projections (GELU, GEGLU, SwiGLU and subclasses; a block that calls its FFN's parts still
-    cuts at the projection, whose [tokens, inner] intermediate is the widest), row bands for its
-    channel RMS norms, and image or output-channel bands for its 2-D and 3-D convs (at the
-    conv itself, so a subclass's forward around it, a causal pad, is untouched). Each site is
-    the module's path. A Transformers gated MLP cuts by tokens as Diffusers' FFNs do, and a
-    Transformers vision tower that reads packed patches and each picture's
-    grid (`forward(hidden_states, grid_thw)`: Qwen2.5-VL, Qwen3-VL, Qwen3.5) runs its pictures in
-    groups. Diffusers' RMS norms (each attention processor's q/k norm) cut by rows, and the RoPE
-    functions Diffusers' processors call (`rope`). A module of linears and activations alone, up
-    projections from its input's width and one down projection (`_ffn_like`), is a feed-forward
-    whoever wrote it, and cuts by tokens. Returns how many it cut."""
-    count = _ropes()
+    cuts at the projection, whose [tokens, inner] intermediate is the widest), row pieces for any
+    norm-like module proven row-local (`norm_like`, `_norm`), and image or output-channel bands
+    for its 2-D and 3-D convs (at the conv itself, so a subclass's forward around it, a causal
+    pad, is untouched). Each site is the module's path. A Transformers gated MLP cuts by tokens as
+    Diffusers' FFNs do, and a Transformers vision tower that reads packed patches and each
+    picture's grid (`forward(hidden_states, grid_thw)`: Qwen2.5-VL, Qwen3-VL, Qwen3.5) runs its
+    pictures in groups. What Diffusers' processors call on q/k cuts by rows where proven row-local
+    (`_ropes`). A module of linears and activations alone, up projections from its input's width
+    and one down projection (`_ffn_like`), is a feed-forward whoever wrote it, and cuts by tokens.
+    Returns how many it cut."""
+    count = _ropes(module)
     for path, sub in module.named_modules():
         if _gated_mlp(sub) and "_cozy_cut" not in vars(sub):
             sub.forward = catch.transparent(_ffn(f"{path}:tokens", sub, _forward(sub)))
@@ -83,17 +87,25 @@ def install(module: nn.Module) -> int:
         ):
             # The instance's own conv shadows its class's, with positional parameters.
             sub._conv_forward = _conv_bands(f"{path}:bands", sub, _conv_of(sub))  # type: ignore[method-assign,assignment]
+            lone = vars(sub).get("_cozy_lone")
+            if (
+                isinstance(lone, tuple)
+                and len(lone) == 2
+                and isinstance(lone[0], int)
+                and isinstance(lone[1], int)
+                and hasattr(type(sub), "_cozy_lone_conv")
+            ):
+                vars(sub)["_cozy_lone_conv"] = _conv_bands(
+                    f"{path}:bands", sub, _lone_of(sub), padding=(lone[0], lone[1])
+                )
             vars(sub)["_cozy_cut"] = True
             count += 1
-        # torch's RMS norm reduces each row alone: token pieces are the whole (v7 H3 13826 ran
-        # out in a DiT block's 546 MiB rms_norm, a site with no cut).
-        if (
-            (type(sub) is nn.RMSNorm or _diffusers_rms(sub))
-            and "forward" not in vars(sub)
-            and "_cozy_cut" not in vars(sub)
-        ):
+        # A norm reduces each row alone: row pieces are the whole (v7 H3 13826 ran out in a DiT
+        # block's 546 MiB rms_norm, a site with no cut), whoever wrote it (`norm_like`).
+        own = vars(sub)
+        if norm_like(sub) is not None and "forward" not in own and "_cozy_cut" not in own:
             norm: nn.Module = sub
-            norm.forward = catch.transparent(_norm(f"{path}:tokens", sub, _forward(sub)))
+            norm.forward = catch.transparent(_norm(f"{path}:rows", sub, _forward(sub)))
             vars(sub)["_cozy_cut"] = True
             count += 1
             continue
@@ -125,13 +137,31 @@ type Conv = Callable[[Tensor, Tensor, Tensor | None], Tensor]
 type Convolution = nn.Conv2d | nn.Conv3d
 
 
+class _LoneConv(Protocol):
+    @staticmethod
+    def _cozy_lone_conv(
+        module: Convolution, x: Tensor, weight: Tensor, bias: Tensor | None
+    ) -> Tensor: ...
+
+
 def _conv_of(module: Convolution) -> Conv:
     """`module`'s class `_conv_forward` as it is at each call."""
     # Each conv class's `_conv_forward` takes its own instance, which `module` is.
     return lambda x, w, b: type(module)._conv_forward(module, x, w, b)  # type: ignore[arg-type]
 
 
-def _conv_bands(site: str, module: Convolution, conv: Conv) -> Conv:
+def _lone_of(module: Convolution) -> Conv:
+    """`module`'s class `_cozy_lone_conv` as it is at each call."""
+    return lambda x, w, b: cast("_LoneConv", type(module))._cozy_lone_conv(module, x, w, b)
+
+
+def _conv_bands(
+    site: str,
+    module: Convolution,
+    conv: Conv,
+    *,
+    padding: tuple[int, int] | None = None,
+) -> Conv:
     """A conv at the level the process keeps for `site`: whole at 0, else in bands of images, else
     (one image, ungrouped) of output channels, each band copied into its slice of the result.
     Measured on a GPU (tests/test_band_live_bytes.py): the band's workspace is what shrinks."""
@@ -148,22 +178,42 @@ def _conv_bands(site: str, module: Convolution, conv: Conv) -> Conv:
             or torch.is_grad_enabled()
             or type(module)._conv_forward not in (nn.Conv2d._conv_forward, nn.Conv3d._conv_forward)
         ):
+            if not torch.is_grad_enabled():
+                return catch.library(lambda: conv(x, weight, bias))
             return conv(x, weight, bias)
         run = functools.partial(_bands, conv, x, weight, bias, by_images, units)
-        need = levelled(units, _conv_need(module, x, units, by_images))
+        need = levelled(units, _conv_need(module, x, units, by_images, padding))
         return catch.cut(site, levels(units), need, run)
 
     return cut
 
 
-def _conv_need(module: Convolution, x: Tensor, units: int, by_images: bool) -> sizing.Per:
+def _conv_need(
+    module: Convolution,
+    x: Tensor,
+    units: int,
+    by_images: bool,
+    padding: tuple[int, int] | None = None,
+) -> sizing.Per:
     """A band's bytes: the whole output, held throughout; the band's output; and, where the conv
     pads by copying (a padding mode other than zeros), the band's padded input (an image band's
     images, or the whole input again for a channel band). cuDNN's workspace is left to allocator
     reclaim and the measured sample."""
-    dims, b = len(module.kernel_size), x.element_size()
+    dims, b = (2 if padding is not None else len(module.kernel_size)), x.element_size()
     spatial = [int(n) for n in x.shape[-dims:]]
-    if module.padding == "same":
+    if padding is not None:
+        sizes = [
+            (n + 2 * p - d * (k - 1) - 1) // s + 1
+            for n, p, d, k, s in zip(
+                spatial,
+                padding,
+                module.dilation[-dims:],
+                module.kernel_size[-dims:],
+                module.stride[-dims:],
+                strict=True,
+            )
+        ]
+    elif module.padding == "same":
         sizes = spatial
     else:
         # Neither "same" nor "valid": torch keeps a padding tuple.
@@ -176,7 +226,7 @@ def _conv_need(module: Convolution, x: Tensor, units: int, by_images: bool) -> s
         ]
     lead = math.prod(int(n) for n in x.shape[: -dims - 1])
     out = lead * module.out_channels * math.prod(sizes) * b
-    copied = module.padding_mode != "zeros"
+    copied = module.padding_mode != "zeros" and padding is None
     whole_in = x.numel() * b
 
     def piece(n: int) -> tuple[int, ...]:
@@ -459,10 +509,15 @@ class _Whole(Exception):
     """A cut's pieces do not join (a call returned no tensor): it runs whole."""
 
 
-#: a vision tower's working bytes per patch, in widths of its hidden state: 16.5 measured on
-#: Qwen3.5-9B's tower (4.6 GiB live for 129,600 patches of width 1152, bf16, run 46568), and
-#: the rotary table it was refused growing
-_TOWER_WIDTHS = 24
+def _tower_made(module: nn.Module) -> int:
+    """What a vision tower's widest block makes a patch, in elements, from its own layers: every
+    projection's output with two temporaries of its width (an unfused activation's, as
+    `_layout_shape` takes one it doesn't know). Its blocks are its longest list of modules; with
+    none, all of it is one block. An upper bound: the site's measured peak replaces it."""
+    lists = [c for c in module.children() if isinstance(c, nn.ModuleList) and len(c)]
+    longest = max(lists, key=len, default=None)
+    blocks = list(longest) if longest is not None else [module]
+    return max(3 * sum(w[1] for m in block.modules() if (w := _widths(m))) for block in blocks)
 
 
 def _gated_mlp(module: nn.Module) -> bool:
@@ -490,8 +545,10 @@ def _tower(module: nn.Module) -> bool:
 def _pictures(site: str, module: nn.Module, forward: Forward) -> Forward:
     """A vision tower's pictures in groups: each attends only to its own patches (`cu_seqlens`),
     so a group's output rows are the whole call's rows for those pictures. Patch rows, the
-    merged rows and any per-layer features join in picture order."""
+    merged rows and any per-layer features join in picture order. A patch's working bytes: its
+    residual stream beside what the tower's widest block makes (`_tower_made`)."""
     whole: list[bool] = []
+    made = _tower_made(module)
 
     def cut(*given: object, **kwargs: object) -> object:
         args = list(given)
@@ -513,7 +570,7 @@ def _pictures(site: str, module: nn.Module, forward: Forward) -> Forward:
             return forward(patches, grid, **kwargs)
         config = getattr(module, "config", None)
         width = int(getattr(config, "hidden_size", patches.shape[-1]))
-        each = _TOWER_WIDTHS * width * patches.element_size()
+        each = (width + made) * patches.element_size()
         out = sum(rows) * width * patches.element_size()
 
         def need(level: int) -> tuple[int, ...]:
@@ -583,55 +640,151 @@ def _tokens(forward: Forward, x: Tensor, tokens: int, level: int, rank: bool = F
     return out.view(*x.shape[:-1], *out.shape[1:])
 
 
-def _diffusers_rms(module: nn.Module) -> bool:
-    """Diffusers' `RMSNorm` as written: every row of its last axis alone (each attention
-    processor's q/k norm, over [batch, tokens, heads, head_dim])."""
-    kind = type(module)
-    return kind.__name__ == "RMSNorm" and kind.__module__ == "diffusers.models.normalization"
+def _norm_widths(module: nn.Module) -> frozenset[int] | None:
+    """The widths of the last axis a leaf module may be a norm over: its own weights' lengths where
+    every one is a vector (a norm's scale and shift, whoever wrote it), or any width (empty) where
+    it holds none and states an `eps` (a norm without an affine: LTX's block norms). None for
+    anything else."""
+    if next(module.children(), None) is not None:
+        return None
+    own = [*module.parameters(recurse=False), *module.buffers(recurse=False)]
+    if not own:
+        return frozenset() if hasattr(module, "eps") else None
+    if any(t.dim() != 1 for t in own):
+        return None
+    return frozenset(int(t.shape[0]) for t in own)
+
+
+def norm_like(module: nn.Module) -> frozenset[int] | None:
+    """`_norm_widths` of a leaf with a forward of its own (torch's, Diffusers', Transformers', a
+    package's, never the Runtime's): a module that may be a norm, which its first call of a shape
+    proves or refuses (`_norm`). `execution.fused` matches these modules too."""
+    forward = type(module).forward
+    if forward is nn.Module.forward or forward.__module__.startswith("cozy_runtime."):
+        return None
+    return _norm_widths(module)
+
+
+#: what `nn.Module` itself keeps on every instance (its mode, hooks and registries)
+_MODULE = frozenset(vars(nn.Module()))
+
+
+def _config(module: nn.Module) -> tuple[object, ...]:
+    """What sets an instance apart from another of its class beside its weights' values: the
+    attributes its class gave it that are scalars or tuples of them (a group norm's groups, a layer
+    norm's shape)."""
+    return tuple(
+        (name, value)
+        for name, value in vars(module).items()
+        if name not in _MODULE
+        and not name.startswith("_")
+        and (
+            isinstance(value, _SCALARS)
+            or (type(value) in (tuple, torch.Size) and all(isinstance(v, _SCALARS) for v in value))
+        )
+    )
+
+
+def _form(args: Sequence[object], kwargs: dict[str, object]) -> tuple[object, ...] | None:
+    """A call's form, what its cut is decided from: each tensor's shape and dtype, each scalar and
+    the names given. None where an argument is anything else."""
+    form: list[object] = [*kwargs]
+    for value in (*args, *kwargs.values()):
+        if isinstance(value, Tensor):
+            form += (value.shape, value.dtype)
+        elif isinstance(value, _SCALARS):
+            form.append(value)
+        else:
+            return None
+    return tuple(form)
+
+
+def _norm_call(
+    widths: frozenset[int], x: object, args: Sequence[object], kwargs: dict[str, object]
+) -> tuple[int, tuple[int | None, ...], tuple[object, ...]] | None:
+    """Where a norm-like call's rows are: its input's longest leading axis, where the input's last
+    axis is as wide as one of the module's vectors (any, for a module with none); each other tensor
+    cut with it where it is as long there at the same rank, else passed whole; and a key for its
+    shape of call. None for any other call, and for an argument that is neither a tensor nor a
+    scalar."""
+    if not isinstance(x, Tensor) or x.dim() < 2 or (widths and int(x.shape[-1]) not in widths):
+        return None
+    lead = [int(n) for n in x.shape[:-1]]
+    axis = lead.index(max(lead))
+    if lead[axis] < 2:
+        return None
+    dims: list[int | None] = []
+    form: list[object] = []
+    for value in (*args[1:], *kwargs.values()):
+        if isinstance(value, Tensor):
+            cut = value.dim() == x.dim() and int(value.shape[axis]) == lead[axis]
+            dims.append(axis if cut else None)
+            form.append((value.dtype, value.dim(), cut))
+        elif isinstance(value, _SCALARS):
+            form.append(value)
+        else:
+            return None
+    return axis, tuple(dims), (axis, x.dtype, x.dim(), tuple(kwargs), *form)
 
 
 def _norm(site: str, module: nn.Module, forward: Forward) -> Forward:
-    """A norm over its trailing `normalized_shape` (torch's), or its last axis (Diffusers' RMSNorm),
-    in pieces of whole rows (tokens). Diffusers' holds an fp32 upcast and its square, then an fp32
-    product: two fp32 temporaries a value."""
-    torch_norm = isinstance(module, nn.RMSNorm)
-    dims = len(cast("tuple[int, ...]", module.normalized_shape)) if torch_norm else 1
-    intermediate = 4 if torch_norm else 8
+    """A norm-like module (`_norm_widths`) in pieces of rows along its input's longest leading axis,
+    where the first call of that shape by its class in its configuration (`_config`) proved its
+    forward row-local there (`_probe`, which also measures what a row allocates). Whole without
+    native memory, in training, under autograd or compilation, and for any other call. A call of the
+    form of the last that ran whole for its form (not a norm's call, not row-local, or too small for
+    a cut to be asked, `catch.cut`'s rule) runs whole at once: an LM's decode calls every norm of
+    every layer each token."""
+    widths = _norm_widths(module)
+    if widths is None:
+        return forward
+    kind = (type(module), _config(module), widths)
+    whole: list[object] = [None]
 
-    def cut(x: object, *args: object, **kwargs: object) -> object:
+    def cut(*args: object, **kwargs: object) -> object:
+        form = _form(args, kwargs)
+        if form is not None and form == whole[0]:
+            return forward(*args, **kwargs)
+        x = args[0] if args else None
+        request = catch.CURRENT.get()
         if (
-            args
-            or kwargs
-            or not isinstance(x, Tensor)
+            module.training
             or torch.is_grad_enabled()
-            or x.dim() <= dims
+            or torch.compiler.is_compiling()
+            or not (request is not None and request.memory.cuda)
         ):
-            return forward(x, *args, **kwargs)
-        row = math.prod(int(n) for n in x.shape[-dims:])
-        tokens = x.numel() // max(row, 1)
-        if tokens < 2:
-            return forward(x)
-        flat = x.reshape(tokens, *x.shape[-dims:])
-        run = functools.partial(_rows, forward, flat, tokens)
-        # torch's rms_norm holds an fp32 upcast of its rows where it is not fused
-        need = levelled(tokens, sizing.norm(tokens, row, x.element_size(), intermediate))
-        out = catch.cut(site, levels(tokens), need, run)
-        return cast(Tensor, out).view(x.shape)
+            return forward(*args, **kwargs)
+        found = _norm_call(widths, x, args, kwargs)
+        if found is None:
+            whole[0] = form
+            return forward(*args, **kwargs)
+        axis, dims, shape = found
+        key = (*kind, *shape)
+        original = cast(_Function, forward)
+        if key not in _LOCAL:
+            if _capturing():
+                return forward(*args, **kwargs)
+            began = time.perf_counter()
+            _LOCAL[key], held = _probe(original, args, kwargs, axis, dims)
+            name = f"{type(module).__module__}.{type(module).__qualname__}"
+            _probed(site, name, axis, _LOCAL[key] is not None, began, held)
+        local = _LOCAL[key]
+        if local is None:
+            whole[0] = form
+            return forward(*args, **kwargs)
+        assert isinstance(x, Tensor)
+        length, (out, made), size = int(x.shape[axis]), local, x.numel()
+        need = levelled(
+            length,
+            lambda n: sizing.peak(math.ceil(out * size), (math.ceil(made * size * n / length),)),
+        )
+        if catch.small(need):
+            whole[0] = form
+            return forward(*args, **kwargs)
+        run = functools.partial(_rowed, original, args, kwargs, axis, dims)
+        return catch.cut(site, levels(length), need, run)
 
-    return cut
-
-
-def _rows(forward: Forward, flat: Tensor, tokens: int, level: int) -> object:
-    if not level:
-        return forward(flat)
-    size, out = pieces(tokens, level), None
-    for at in range(0, tokens, size):
-        catch.checkpoint()
-        part = cast(Tensor, forward(flat[at : at + size]))
-        out = part.new_empty((tokens, *part.shape[1:])) if out is None else out
-        out[at : at + part.shape[0]].copy_(part)
-        del part
-    return out
+    return cast("Forward", cut)  # it takes the module's arguments as given
 
 
 def _rms_contract(module: nn.Module, kinds: Sequence[str]) -> tuple[bool, int, int] | None:
@@ -713,98 +866,168 @@ def _rms_bands(forward: Forward, x: Tensor, axis: int, level: int) -> object:
     return out
 
 
-class Rows(Protocol):
-    """Where a RoPE call's sequence rows are: the axis of its input, or None (it runs whole)."""
+class _Function(Protocol):
+    """A function a processor calls, as its cut takes it: any arguments."""
 
-    def __call__(
-        self, x: Tensor, freqs: object, /, *args: object, **kwargs: object
-    ) -> int | None: ...
+    def __call__(self, *args: object, **kwargs: object) -> object: ...
 
 
-class Rotation(Protocol):
-    """A RoPE function: its input and tables first, then whatever else it takes."""
-
-    def __call__(self, x: Tensor, freqs: object, /, *args: object, **kwargs: object) -> Tensor: ...
-
-
-def _real_rows(x: Tensor, freqs: object, /, *args: object, **kwargs: object) -> int | None:
-    """`diffusers.models.embeddings.apply_rotary_emb`: (cos, sin) tables, [S, D], over the axis
-    it is told (`sequence_dim`, 2 by default). Its complex form (Lumina's) runs whole."""
-    real = args[0] if args else kwargs.get("use_real", True)
-    axis = args[2] if len(args) > 2 else kwargs.get("sequence_dim", 2)
-    return axis if real is True and isinstance(axis, int) and axis in (1, 2) else None
+#: a function's original, on its cut (`rows`)
+_ORIGINAL = "_cozy_rows"
+#: what a call's arguments beside its input may be: tables (tensors, or a tuple or list of them) and
+#: these; any other object (a cache, a module) may be written, so such a call runs whole
+_SCALARS = (bool, int, float, str, type(None))
+#: what the first probe of a call's shape found (`_probe`), by `_call`'s key: its output's bytes
+#: and the bytes it allocates, each an element of its input; None where it is not row-local along
+#: that axis
+_LOCAL: dict[tuple[object, ...], tuple[float, float] | None] = {}
 
 
-def _complex_rows(x: Tensor, freqs: object, /, *args: object, **kwargs: object) -> int | None:
-    """Qwen-Image's `apply_rotary_emb_qwen`: a complex table, [S, D/2], over [B, S, H, D]. Its
-    real form lines its tables up with the heads, and runs whole."""
-    real = args[0] if args else kwargs.get("use_real", True)
-    return 1 if real is False else None
-
-
-#: The RoPE functions Diffusers' attention processors call before dispatch, by the module that
-#: defines each, its name there, and where a call's sequence rows are (`Rows`).
-_QWEN = "diffusers.models.transformers.transformer_qwenimage"
-_ROPES: tuple[tuple[str, str, Rows], ...] = (
-    ("diffusers.models.embeddings", "apply_rotary_emb", _real_rows),
-    (_QWEN, "apply_rotary_emb_qwen", _complex_rows),
-    (f"{_QWEN}21", "apply_rotary_emb_qwen", _complex_rows),
-)
-#: a RoPE function's original, on its cut (`rope`)
-_ORIGINAL = "_cozy_rope"
-#: a piece's temporaries a rotated value: its fp32 upcast and the upcast rotation, a product of
-#: each with its table, and the rotation itself
-_ROTATED = 14
-
-
-def _ropes() -> int:
-    """Cut every `_ROPES` function this process has loaded: each where it is defined, and every
-    loaded Diffusers module's name bound to it (a processor's module imported it by name), so a
-    processor finds the cut whichever way it reaches it. Returns how many it cut now."""
-    cut: dict[int, Rotation] = {}
-    for name, attribute, rows in _ROPES:
-        found = sys.modules.get(name)
-        original = vars(found).get(attribute) if found is not None else None
-        if not callable(original) or _ORIGINAL in vars(original):
+def _ropes(module: nn.Module) -> int:
+    """Cut what the attention processors under `module` call on their queries and keys before
+    dispatch (their RoPE, whatever its name), whoever wrote the processor: every Diffusers
+    function its `__call__` reaches, by a name it imported (aliased or not) or as an attribute of a
+    Diffusers module it holds, and those its own module's functions reach in turn. Each is rebound
+    to its cut (`rows`) where the processor finds it and where Diffusers defines it, so every way
+    to it reaches the one cut. A call is cut only where its shape proves row-local (`_probe`);
+    every other runs as written. Package code is followed, never cut. Returns how many it cut."""
+    count, called = 0, set()
+    for sub in module.modules():
+        processor = getattr(sub, "processor", None)
+        call = getattr(type(processor), "__call__", None) if processor is not None else None
+        if not isinstance(call, types.FunctionType) or id(call) in called:
             continue
-        cut[id(original)] = rope(cast("Rotation", original), rows)
-    if cut:
-        for name, loaded in list(sys.modules.items()):
-            if name.startswith("diffusers.") and loaded is not None:
-                bound = vars(loaded)
-                for key, value in list(bound.items()):
-                    if id(value) in cut and callable(value):
-                        bound[key] = cut[id(value)]
-    return len(cut)
+        called.add(id(call))
+        home, names = call.__module__, call.__globals__
+        stack, walked = [call.__code__], {id(call)}
+        while stack:
+            code = stack.pop()
+            stack.extend(c for c in code.co_consts if inspect.iscode(c))
+            for name in code.co_names:
+                found = names.get(name)
+                if isinstance(found, types.ModuleType) and found.__name__.startswith("diffusers."):
+                    # `module.function(...)`: its functions this code names, rebound there
+                    for attribute in code.co_names:
+                        held = vars(found).get(attribute)
+                        if isinstance(held, types.FunctionType):
+                            count += _rebind(vars(found), attribute, held)
+                    continue
+                if not isinstance(found, types.FunctionType):
+                    continue
+                original = vars(found).get(_ORIGINAL, found)
+                if original.__module__ == home and id(original) not in walked:
+                    walked.add(id(original))
+                    stack.append(original.__code__)
+                count += _rebind(names, name, found)
+    return count
 
 
-def rope(original: Rotation, rows: Rows) -> Rotation:
-    """`original`, a RoPE function a Diffusers attention processor calls on its queries and keys
-    before dispatch, in pieces of their sequence rows (`rows` says where they are; None: whole), at
-    the level native selection takes under the current block. It rotates each value alone with
-    its row's table entry, so a piece is the whole call's rows, byte for byte: PAN2's fp32
-    temporaries were 0.8 GiB a call (cr-320). Whole outside a named block, under autograd, and for
-    an input that is not contiguous [B, ·, ·, D] or tables that are not one row a token."""
+#: each Diffusers function's cut, by its original's id: one cut wherever it is bound
+_CUTS: dict[int, _Function] = {}
 
-    def cut(x: Tensor, freqs: object, /, *args: object, **kwargs: object) -> Tensor:
-        axis = (
-            rows(x, freqs, *args, **kwargs)
-            if isinstance(x, Tensor) and x.dim() == 4 and x.is_contiguous()
-            else None
-        )
-        site = None if axis is None or torch.is_grad_enabled() else catch.site("rope")
-        if site is None or axis is None:
-            return original(x, freqs, *args, **kwargs)
+
+def _rebind(names: dict[str, object], name: str, found: types.FunctionType) -> int:
+    """`names[name]`, a Diffusers function, bound to its cut there and in the module that defines
+    it; 1 where it was cut now."""
+    original: types.FunctionType = vars(found).get(_ORIGINAL, found)
+    if not original.__module__.startswith("diffusers."):
+        return 0
+    made = id(original) not in _CUTS
+    cut = _CUTS[id(original)] if not made else _CUTS.setdefault(id(original), rows(original))
+    names[name] = cut
+    defined, called = sys.modules.get(original.__module__), original.__name__
+    if defined is not None and vars(defined).get(called) is original:
+        vars(defined)[called] = cut
+    return int(made)
+
+
+def _call(
+    x: Tensor, args: Sequence[object], kwargs: dict[str, object]
+) -> tuple[int, tuple[int | None, ...], tuple[object, ...]] | None:
+    """Where a call's sequence rows are: the axis of `x` (neither its first nor its last) whose
+    length its tables are indexed by, each table's axis of that length (None: it has none and is
+    passed whole), and a key for its shape of call. None where the axis isn't one (no table has it,
+    a table has it twice, or two axes could be it), where an argument is neither a table nor a
+    scalar, or where the call mixes activations: a second tensor like `x` (its shape and dtype), or
+    two of `x`'s rank and dtype that share one shape (attention's keys and values, whatever their
+    length). Attention is `attend`'s: a processor's dispatch reaches it there."""
+    tables: list[Tensor] = []
+    form: list[object] = []
+    for value in (*args[1:], *kwargs.values()):
+        items = value if type(value) in (tuple, list) else (value,)
+        form.append(type(value).__name__)
+        for item in cast("Sequence[object]", items):
+            if isinstance(item, Tensor):
+                if item.shape == x.shape and item.dtype == x.dtype:
+                    return None
+                tables.append(item)
+                form.append((item.dtype, item.dim()))
+            elif isinstance(item, _SCALARS):
+                form.append(item)
+            else:
+                return None
+    activations = [(t.shape, t.dtype) for t in tables if t.dim() == x.dim() and t.dtype == x.dtype]
+    if len(set(activations)) < len(activations):
+        return None
+    found = None
+    for axis in range(1, x.dim() - 1):
         length = int(x.shape[axis])
-        tables = list(freqs) if isinstance(freqs, list | tuple) else [freqs]
-        if length < 2 or not all(
-            isinstance(t, Tensor) and t.dim() >= 1 and t.shape[0] == length for t in tables
+        dims = [[d for d, size in enumerate(t.shape) if size == length] for t in tables]
+        if length < 2 or not any(dims) or any(len(d) > 1 for d in dims):
+            continue
+        if found is not None:
+            return None
+        found = axis, tuple(d[0] if d else None for d in dims)
+    if found is None:
+        return None
+    return *found, (found, x.dtype, x.dim(), tuple(kwargs), *form)
+
+
+def rows(original: _Function) -> _Function:
+    """`original`, a function a Diffusers attention processor calls before dispatch, in pieces of
+    its input's sequence rows (`_call`), each with its tables' rows, at the level native selection
+    takes under the current block, where its first call of that shape proved it row-local
+    (`_probe`): PAN2's RoPE held 0.8 GiB of fp32 temporaries a call (cr-320). Whole outside a
+    named block, under autograd or compilation, and for any other call. A rotation its first call
+    of a shape proves the fused kernel's runs in one launch from then on (`fused.rotation`)."""
+
+    def cut(*args: object, **kwargs: object) -> object:
+        from cozy_runtime.internal.execution import fused
+
+        return fused.rotation(original, eager, args, kwargs)
+
+    def eager(*args: object, **kwargs: object) -> object:
+        x = args[0] if args else None
+        if (
+            not isinstance(x, Tensor)
+            or x.dim() < 3
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
         ):
-            return original(x, freqs, *args, **kwargs)
+            return original(*args, **kwargs)
+        found = _call(x, args, kwargs)
+        site = None if found is None else catch.site("rows")
+        if found is None or site is None:
+            return original(*args, **kwargs)
+        axis, dims, shape = found
+        key = (id(original), *shape)
+        if key not in _LOCAL:
+            if _capturing():
+                return original(*args, **kwargs)
+            began = time.perf_counter()
+            local, held = _probe(original, args, kwargs, axis, dims)
+            _LOCAL[key] = local
+            name = f"{original.__module__}.{getattr(original, '__qualname__', '')}"
+            _probed(site, name, axis, local is not None, began, held)
+        local = _LOCAL[key]
+        if local is None:
+            return original(*args, **kwargs)
+        length, (out, made), size = int(x.shape[axis]), local, x.numel()
         need = levelled(
-            length, sizing.norm(length, x.numel() // length, x.element_size(), _ROTATED)
+            length,
+            lambda n: sizing.peak(math.ceil(out * size), (math.ceil(made * size * n / length),)),
         )
-        run = functools.partial(_rotated, original, x, freqs, axis, args, kwargs)
+        run = functools.partial(_rowed, original, args, kwargs, axis, dims)
         return catch.cut(site, levels(length), need, run)
 
     functools.update_wrapper(cut, original)
@@ -812,28 +1035,133 @@ def rope(original: Rotation, rows: Rows) -> Rotation:
     return cut
 
 
-def _rotated(
-    original: Rotation,
-    x: Tensor,
-    freqs: object,
-    axis: int,
+def _probed(site: str, function: str, axis: int, local: bool, began: float, held: int) -> None:
+    """A probe's verdict and cost, in one line and in the request's record beside its site."""
+    ms = (time.perf_counter() - began) * 1e3
+    said = f"row-local along axis {axis}: cut" if local else "not row-local: whole"
+    print(f"cozy-runtime: {function} {said} (its probe {ms:.1f} ms, {held} B)", file=sys.stderr)
+    request = catch.CURRENT.get()
+    if request is not None:
+        probe: SplitProbe = {"function": function, "local": local, "ms": ms, "bytes": held}
+        request.working_splits[f"{site}:probe"] = {
+            "site": site,
+            "levels": {},
+            "chosen": {},
+            "probe": probe,
+        }
+
+
+def _probe(
+    original: _Function,
     args: Sequence[object],
     kwargs: dict[str, object],
+    axis: int,
+    dims: Sequence[int | None],
+) -> tuple[tuple[float, float] | None, int]:
+    """Whether `original` is row-local along `axis` for this shape of call, from copies of two of
+    the call's middle rows: called on both together and on each alone, it must give the same bits
+    a row, in rows lined up with its input's. Then (its output's bytes, the bytes it allocates),
+    each an element of its input, counted as the pair ran (every fresh tensor its ops made, an upper
+    bound on what it holds at once). None where it is not, or raises. Beside it, the bytes the
+    probe held: its copies of the pair's rows and what the pair's call made."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Made(TorchDispatchMode):
+        made = 0
+
+        def __torch_dispatch__(
+            self,
+            func: object,
+            types: tuple[type, ...],
+            args: tuple[object, ...] = (),
+            kwargs: dict[str, object] | None = None,
+        ) -> object:
+            out = func(*args, **(kwargs or {}))  # type: ignore[operator]  # an OpOverload
+            returns = func._schema.returns  # type: ignore[attr-defined]  # an OpOverload's
+            outs = out if isinstance(out, tuple | list) else (out,)
+            for tensor, slot in zip(outs, returns, strict=False):
+                if isinstance(tensor, Tensor) and slot.alias_info is None:
+                    self.made += tensor.numel() * tensor.element_size()
+            return out
+
+    x = cast(Tensor, args[0])
+    middle = (int(x.shape[axis]) - 2) // 2
+    counted, copied = Made(), 0  # type: ignore[no-untyped-call]  # TorchDispatchMode's __init__
+    try:
+        given, named = _sliced(args, kwargs, axis, dims, middle, 2, copy=True)
+        leaves = tree_leaves((given, named))
+        copied = sum(t.numel() * t.element_size() for t in leaves if isinstance(t, Tensor))
+        elements = cast(Tensor, given[0]).numel()
+        with counted:
+            pair = original(*given, **named)
+        if not (
+            isinstance(pair, Tensor)
+            and pair.dim() > axis
+            and pair.shape[:axis] == x.shape[:axis]
+            and pair.shape[axis] == 2
+        ):
+            return None, copied + counted.made
+        for row in (0, 1):
+            given, named = _sliced(args, kwargs, axis, dims, middle + row, 1, copy=True)
+            one = original(*given, **named)
+            if not (isinstance(one, Tensor) and torch.equal(pair.narrow(axis, row, 1), one)):
+                return None, copied + counted.made
+    except Exception:  # a call it can't take in pieces runs whole
+        return None, copied + counted.made
+    made = (pair.numel() * pair.element_size() / elements, counted.made / elements)
+    return made, copied + counted.made
+
+
+def _sliced(
+    args: Sequence[object],
+    kwargs: dict[str, object],
+    axis: int,
+    dims: Sequence[int | None],
+    at: int,
+    n: int,
+    copy: bool = False,
+) -> tuple[tuple[object, ...], dict[str, object]]:
+    """The call's arguments for its rows [at, at + n): its input along `axis`, each table along its
+    own (`dims`, in `_call`'s order), the rest as given; with `copy`, every tensor copied."""
+    tables = iter(dims)
+
+    def table(t: Tensor) -> Tensor:
+        dim = next(tables)
+        part = t if dim is None else t.narrow(dim, at, n)
+        return part.clone() if copy else part
+
+    def value(v: object) -> object:
+        if isinstance(v, Tensor):
+            return table(v)
+        if type(v) in (tuple, list):
+            parts = [table(t) if isinstance(t, Tensor) else t for t in cast("Sequence[object]", v)]
+            return parts if type(v) is list else tuple(parts)
+        return v
+
+    x = cast(Tensor, args[0]).narrow(axis, at, n)
+    rest = tuple(value(v) for v in args[1:])
+    named = {k: value(v) for k, v in kwargs.items()}
+    return (x.clone() if copy else x, *rest), named
+
+
+def _rowed(
+    original: _Function,
+    args: Sequence[object],
+    kwargs: dict[str, object],
+    axis: int,
+    dims: Sequence[int | None],
     level: int,
-) -> Tensor:
+) -> object:
     if not level:
-        return original(x, freqs, *args, **kwargs)
+        return original(*args, **kwargs)
+    x = cast(Tensor, args[0])
     length = int(x.shape[axis])
     size, out = pieces(length, level), None
     for at in range(0, length, size):
         catch.checkpoint()
         n = min(size, length - at)
-        tables = (
-            type(freqs)(cast(Tensor, t).narrow(0, at, n) for t in freqs)
-            if isinstance(freqs, list | tuple)
-            else cast(Tensor, freqs).narrow(0, at, n)
-        )
-        part = original(x.narrow(axis, at, n), tables, *args, **kwargs)
+        given, named = _sliced(args, kwargs, axis, dims, at, n)
+        part = cast(Tensor, original(*given, **named))
         if out is None:
             out = part.new_empty((*x.shape[:axis], length, *part.shape[axis + 1 :]))
         out.narrow(axis, at, n).copy_(part)
@@ -969,9 +1297,14 @@ def split[T](
         hostable and request is not None and request.hosted.get(hsite, _ESTIMATED) != _ESTIMATED
     )
     if not on_host:
-        try:
+        try:  # refused before a window runs, its whole goes to host: a cheaper step stands behind
             return catch.cut(
-                site, deepest, need, lambda level: run(window(level), False), pure=pure
+                site,
+                deepest,
+                need,
+                lambda level: run(window(level), False),
+                pure=pure,
+                behind=hostable,
             )
         except catch.Unplaced as exc:  # refused before a window ran (or the op is pure)
             if not hostable or request is None:
@@ -995,7 +1328,9 @@ def whole(part: Tensor, shape: Sequence[int], key: str, host: bool, zeros: bool 
     if host:
         return _pinned(shape, part.dtype, part.device, zeros)
     try:
-        return part.new_zeros(shape) if zeros else part.new_empty(shape)
+        # Refused, the whole goes to host here: cheaper than varena's last resort.
+        with catch.fallback(catch.CURRENT.get() is not None and not _capturing()):
+            return part.new_zeros(shape) if zeros else part.new_empty(shape)
     except BaseException as exc:
         request = catch.CURRENT.get()
         if request is None or not part.is_cuda or not is_capacity(exc) or _capturing():
@@ -1004,6 +1339,9 @@ def whole(part: Tensor, shape: Sequence[int], key: str, host: bool, zeros: bool 
         try:
             out = _pinned(shape, part.dtype, part.device, zeros)
         except Exception as failed:
+            if is_capacity(failed):  # the machine's host memory refused it too: its line says so
+                unwind(exc)
+                raise failed from None
             exc.add_note(f"its whole output in host memory failed too: {failed}")
             raise exc from None
         unwind(exc)
@@ -1034,9 +1372,10 @@ def ahead(key: str, host: bool, zeros: bool) -> Tensor | None:
     if host:
         return _pinned(shape, dtype, device, zeros)
     try:
-        if zeros:
-            return torch.zeros(shape, dtype=dtype, device=device)
-        return torch.empty(shape, dtype=dtype, device=device)
+        with catch.fallback(True):  # refused, the split takes the host rung
+            if zeros:
+                return torch.zeros(shape, dtype=dtype, device=device)
+            return torch.empty(shape, dtype=dtype, device=device)
     except BaseException as exc:
         if not is_capacity(exc):
             raise

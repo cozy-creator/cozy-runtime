@@ -162,12 +162,16 @@ def conv3d(
                 return out
             if code != -1:
                 raise RuntimeError(f"cozy conv: conv3d: {module.error_name(code)}")
+        from cozy_runtime.internal.execution import catch
+
         x = x.contiguous(memory_format=torch.channels_last_3d)
         if last_tap:
-            out = torch.nn.functional.conv2d(x[:, :, 0], weight[:, :, 0], bias, stride[1:])
+            out = catch.library(
+                lambda: torch.nn.functional.conv2d(x[:, :, 0], weight[:, :, 0], bias, stride[1:])
+            )
             out = out.unsqueeze(2)
         else:
-            out = torch.nn.functional.conv3d(x, weight, bias, stride)
+            out = catch.library(lambda: torch.nn.functional.conv3d(x, weight, bias, stride))
         out = out.contiguous(memory_format=torch.channels_last_3d)
     return out if residual is None else out.add_(residual)
 

@@ -87,6 +87,7 @@ from tensorfs.executor import (
     Load,
     Malformed,
     Map,
+    ModelNeed,
     PrepareRequest,
     Request,
     Start,
@@ -96,34 +97,13 @@ from tensorfs.executor import (
 )
 from tensorfs.varena import _runtime as varena
 
-
-class _ModelNeed(Protocol):
-    """TensorFS's request for a model read now (cl-966)."""
-
-    def __call__(self, *, manifest: str, components: list[str]) -> Request: ...
-
-
-#: None in a TensorFS before it.
-_MODEL_NEED: _ModelNeed | None = getattr(tensorfs.executor, "ModelNeed", None)
-
-
-class _Vigil(Protocol):
-    """TensorFS's native vigil (cl-977): a thread outside the GIL that answers TensorD's hang
-    watch on `fd` with this process's own threads, which TensorD may not be allowed to read."""
-
-    def __call__(self, fd: int) -> None: ...
-
-
-#: None in a TensorFS before it.
-_VIGIL: _Vigil | None = getattr(tensorfs.executor, "vigil", None)
-
 from cozy_runtime import __version__ as RUNTIME_VERSION
 from cozy_runtime import graphs, weights_store
 from cozy_runtime.accel import stepcache
 from cozy_runtime.accel.attention import _close as close_producer_states
 from cozy_runtime.accel.kernels import _SETS as KERNEL_SETS
 from cozy_runtime.accel.kernels import Launch, Plan, TritonKernels
-from cozy_runtime.author import _activity, _phases, _split, _watchers
+from cozy_runtime.author import _activity, _model, _phases, _split, _watchers
 from cozy_runtime.author import _request_path as request_path
 from cozy_runtime.author._activity import ThreadPoolExecutor
 from cozy_runtime.author._artifacts import ModelChoice
@@ -166,7 +146,7 @@ from cozy_runtime.author._model import (
     WarningRow,
     component_use,
 )
-from cozy_runtime.author._observations import DEVICE, PLANS, Attribution, Observation
+from cozy_runtime.author._observations import DEVICE, FIELDS_CAP, PLANS, Attribution, Observation
 from cozy_runtime.author._preview import PreviewFrame
 from cozy_runtime.author._services import AdjustmentRow, ProgressFrame
 from cozy_runtime.author._services import Attempt as AuthorAttempt
@@ -191,6 +171,7 @@ from cozy_runtime.internal import (
     effect_interfaces,
     execution_evidence,
     fp8_linear,
+    fused_rows,
     int8_linear,
     kernel_cache,
     kernel_compile,
@@ -466,16 +447,23 @@ _TELLS: contextvars.ContextVar[bool] = contextvars.ContextVar("cozy_tells", defa
 _TOLD: set[str] = set()
 
 
+def code_path(entrypoint: str, payload: object) -> str:
+    """The code path a call takes, as varena keeps the card's room for it (var-040): its function
+    and the names of the non-empty inputs it gave, never their values. A path's first run in a
+    process loads libraries its others never did (a Qwen Image 2 edit's references reach an FFT)."""
+    fields = cast("dict[str, object]", payload) if isinstance(payload, dict) else {}
+    given = sorted(name for name, value in fields.items() if value not in (None, "", [], {}))
+    return " ".join([entrypoint, *given])
+
+
 def _scratch(command: Invoke) -> Path | None:
     """The call's own folder in its project (`call_scope`); none: the executor's."""
-    value = getattr(command, "scratch", None)  # a TensorFS before cl-984 has none
-    return Path(value) if value else None
+    return Path(command.scratch) if command.scratch else None
 
 
 def _call_store(command: Invoke) -> Path | None:
     """The TensorFS store this call writes its weights outputs into; none: the executor's."""
-    value = getattr(command, "store", None)
-    return Path(value) if value else None
+    return Path(command.store) if command.store else None
 
 
 class _CommandTeller:
@@ -586,8 +574,7 @@ def _replay_code(command: Invoke, request: str) -> str:
 
 def _show_checkpoint(exchange: Exchange, slot: str, model_id: str, revision: str) -> None:
     """A weights output's checkpoint as the run's checkpoint item (`CheckpointItem`)."""
-    # The published TensorFS executor record retains this historical wire spelling.
-    answer = exchange(CheckpointItem(output=slot, repo_id=model_id, revision=revision))
+    answer = exchange(CheckpointItem(output=slot, model_id=model_id, revision=revision))
     if not answer.ok:
         raise RuntimeFailure(
             answer.detail or "the machine refused the checkpoint item",
@@ -883,6 +870,7 @@ class _Ranks:
                 "exchange": reply.exchange,
                 "steps": reply.steps,
                 "stages": reply.stages,
+                "crossed": reply.crossed,
             }
         answered = list(zip(group.followers, replies, strict=True))
         ranks.clear({0: ranks.sequence, **{f.rank: r.meetings for f, r in answered}})
@@ -1013,9 +1001,8 @@ def _construction_record(prepare: Mapping[str, object]) -> Reply:
 
 
 def _unbound(command: Invoke) -> dict[str, tuple[str, str]]:
-    """The on-demand slots TensorD bound no checkpoint, each with why (xs-186). A TensorFS
-    before it sends none."""
-    return dict(getattr(command, "unbound", None) or {})
+    """The on-demand slots TensorD bound no checkpoint, each with why (xs-186)."""
+    return dict(command.unbound)
 
 
 class _OnDemand:
@@ -1087,6 +1074,15 @@ class _PlanRefusal(RuntimeError):
     def __init__(self, code: str, detail: str) -> None:
         super().__init__(detail)
         self.code = code
+
+
+def _fitted(common: Mapping[str, Scalar], fields: Mapping[str, Scalar]) -> list[dict[str, Scalar]]:
+    """`fields` in as many rows as an observation's fields take (`FIELDS_CAP`), in order, each row
+    `common` too; one row of `common` alone when `fields` is empty."""
+    room = FIELDS_CAP - len(common)
+    items = list(fields.items())
+    rows = [{**common, **dict(items[at : at + room])} for at in range(0, len(items), room)]
+    return rows or [dict(common)]
 
 
 def _dense(kernels: Iterable[str]) -> str:
@@ -1197,8 +1193,6 @@ class Executor:
         self.imported = False
         #: children forked from this import-only process and not reaped yet (`fork/1`)
         self.forked: set[int] = set()
-        #: the vigil's line for TensorD, until it follows the device Start's reply (cl-977)
-        self.vigil_line: socket.socket | None = None
         self.package_warmed = False
         #: rank 0 only: each follower's own start ledger, in rank order
         self.follower_stages: list[list[object]] = []
@@ -1374,8 +1368,6 @@ class Executor:
             "previews": 1,
             # TensorD may send `release` (idle constructions go): `release_constructions`.
             "releases": 1,
-            # A device Start that asks for it hands TensorD its vigil's line (cl-977).
-            "vigil": int(_VIGIL is not None),
         }
 
     # ------------------------------------------------------------- the group (cr-068)
@@ -1529,7 +1521,13 @@ class Executor:
         if transport is not None:
             from cozy_runtime.internal.parallel import ulysses
 
-            crossing = {"transport": {**transport.document(), "exchange": ulysses.taken()}}
+            crossing = {
+                "transport": {
+                    **transport.document(),
+                    "exchange": ulysses.taken(),
+                    "stages": spmd.taken(),
+                }
+            }
         if self.group is not None:
             # each follower's exchanges, step points and stalls, by its GPU (`wire.RunReply`)
             crossing["followers"] = {
@@ -1558,7 +1556,7 @@ class Executor:
     def _follow_display(self, command: Invoke) -> None:
         """A display GPU's limit as its display uses it now: the machine reads it for each request
         (an older one never sends it, and the limit stays Start's)."""
-        limits = tuple(getattr(command, "display_limit", ()) or ())
+        limits = tuple(command.display_limit)
         memory = self.host.memory
         if limits and memory is not None and memory.cuda:
             self.host.display_limit = limits
@@ -1666,6 +1664,7 @@ class Executor:
                 copy_engine.install(exchange, self.pg)
         except Exception as exc:
             return self._unformed(exc, "form")
+        spmd.formed()
         if self.comms is not None:
             self.comms.pg = self.pg
         return reply
@@ -1757,6 +1756,7 @@ class Executor:
             exchange=exchange,
             formed=self.host._formed if exchange else None,
         )
+        spmd.formed()
         if self.host.comms is not None:
             self.host.comms.pg = self.host.pg
 
@@ -1817,12 +1817,15 @@ class Executor:
         from cozy_runtime.internal.parallel import ulysses
 
         ulysses.taken()  # what an earlier attempt left uncounted is not this one's
+        spmd.taken()
         stage_memo.ENGINE.open(None, spool)
         if self.residency is not None:
             self.residency.open_attempt()
         try:
             with (
-                self._request(command.request_id) as rows,
+                self._request(
+                    command.request_id, code_path(asked.entrypoint, asked.payload)
+                ) as rows,
                 attention_sol.observing(held=states) as sol,
                 attention_ulysses.observing() as served,
                 spmd.attempt(ranks, entropy),
@@ -1858,6 +1861,9 @@ class Executor:
                 finally:
                     with contextlib.suppress(Exception):
                         ranks.end(outcome is not None and outcome.terminal == "succeeded")
+                memory = self.host.requests.get(command.request_id)
+                if outcome is not None and memory is not None:
+                    memory.completed = outcome.terminal == "succeeded"
                 if self.host.memory is not None:
                     working = accel.allocator_peak(self.host.memory, command.request_id)
                 exchange = ulysses.taken()
@@ -1905,6 +1911,7 @@ class Executor:
             ),
             memory=msgspec.to_builtins(rows[0]) if rows else None,
             exchange=exchange,
+            crossed=spmd.taken(),
             steps={
                 name: list(track.series or ())
                 for name, track in (record.attribution.steps if record else {}).items()
@@ -1924,11 +1931,7 @@ class Executor:
     def _ended(outcome: Outcome, interrupted: bool) -> Outcome:
         """An aborted collective after the group's interrupt is that GPU's call ending, not
         its device failing (`spmd`)."""
-        if (
-            interrupted
-            and outcome.code == DEVICE_FAULT
-            and outcome.message.startswith("DistBackendError")
-        ):
+        if interrupted and outcome.collective:
             return Outcome("failed", "runtime", ENDED, outcome.message)
         return outcome
 
@@ -2026,6 +2029,9 @@ class Executor:
             )
         if hosted:
             object.__setattr__(model, "_cozy_placement", spmd.Placement(hosted, self.rank))
+        # A stage with no sharded component runs on one GPU of the group (`spmd.place`).
+        object.__setattr__(model, "_cozy_group_stages", spmd.Stages(sharded, hosted, roots))
+        _model.PLACE[0] = spmd.place
         self.facts["sequence_parallel"] = {
             "degree": self.world,
             "rank": self.rank,
@@ -2090,15 +2096,7 @@ class Executor:
 
     def start(self, command: Start) -> Reply:
         with self._device_work():
-            reply = self._start(command)
-        # The vigil starts with the device (an import-only parent stays single-threaded to fork),
-        # its line following this reply (`_answer`).
-        vigil = _VIGIL if getattr(command, "vigil", False) and self.rank == 0 else None
-        if vigil is not None and reply.get("ok") and self.started and self.vigil_line is None:
-            ours, self.vigil_line = socket.socketpair()
-            vigil(ours.detach())
-            reply["descriptor"] = True
-        return reply
+            return self._start(command)
 
     def _start(self, command: Start) -> Reply:
         """Bring EVERY rank up before any construction: seal, group, torch, package, warmup.
@@ -2121,8 +2119,7 @@ class Executor:
         degree = command.sequence_parallel_degree or 1
         self.host.shared = command.shared
         self.host.gpu_memory_limit = command.gpu_memory_limit
-        # An older machine's Start names none.
-        self.host.display_limit = tuple(getattr(command, "display_limit", ()) or ())
+        self.host.display_limit = tuple(command.display_limit)
         # A dev machine (`dev = true` in its config.toml) audits its CUDA graphs' replays.
         graphs.AUDIT = bool(getattr(command, "dev", False))
         if pacing.configure(pace := command.display_pace) and pace is not None:
@@ -2310,6 +2307,7 @@ class Executor:
                 if not command.import_only and cpu_group:
                     with _phases.phase("joining the group's GPUs"):
                         self.pg = self.group.form(cast("ModuleType", self.torch), _SEALED)
+                        spmd.formed()
                     stage("group_form")
                 elif not command.import_only:
                     with _phases.phase("measuring the links between GPUs"):
@@ -2331,6 +2329,7 @@ class Executor:
                             exchange=exchange,
                             formed=self._formed if exchange else None,
                         )
+                        spmd.formed()
                     stage("group_form")
         except GroupRefusal as exc:
             return self._group_refusal(exc)
@@ -2865,9 +2864,12 @@ class Executor:
             # its whole stage on a fallback while it landed (Klein's on-demand upsampler; H3's
             # nvfp4 layers through step 1 on an RTX 5090, cr-241; on two 5060 Tis, cr-261). Each
             # first ask waits for it; a group's GPUs state theirs in their load's reply. So does
-            # counter noise's kernel, which a recorded step's draw needs before its capture.
+            # counter noise's kernel, which a recorded step's draw needs before its capture, and
+            # the fused rows' kernels, which each norm's and rotation's first call proves
+            # (`execution.fused`).
             leaves.prime(torch, torch.cuda.current_device())
             philox.prime(torch.cuda.current_device())
+            fused_rows.prime(torch.cuda.current_device())
             if self.world > 1:  # a group's int8 wire (`ulysses`)
                 from cozy_runtime.internal.parallel import turn
 
@@ -3580,10 +3582,10 @@ class Executor:
         them itself as before. For call `request_id`, else the one running here."""
         context = CURRENT.get()
         request_id = request_id or (context.request_id if context is not None else None)
-        if request_id is None or _MODEL_NEED is None:
+        if request_id is None:
             return
         for binding in load.models:
-            self._ask(_MODEL_NEED(manifest=binding.snapshot, components=list(binding.components)), request_id)
+            self._ask(ModelNeed(manifest=binding.snapshot, components=list(binding.components)), request_id)
 
     def _need_now(self, request_id: str, parameter: str) -> None:
         """`ctx.need`: a model this call builds at its first read, asked of TensorD now on a thread of its own, so what of
@@ -3865,8 +3867,8 @@ class Executor:
                 prepared = target.prepared.pop(command.request_id, None)
             if prepared is None:  # trimmed by a prepare meanwhile
                 return target._unadmitted(command) or {}
-            # Dev-only (`cozy run --attention-capture`): TensorFS carries it from 0.25.
-            capture = str(getattr(command, "attention_capture", "") or "")
+            # Dev-only (`cozy run --attention-capture`).
+            capture = command.attention_capture
             sites: Sequence[tuple[str, str, object, int]] = ()
             if capture:
                 try:
@@ -4000,7 +4002,10 @@ class Executor:
                     "detail": self.poisoned or "executor stopped during request preparation",
                 }
             self.prepared[command.request_id] = replace(
-                prepared, stages=waits.stages, asked=command if self.world > 1 else None
+                prepared,
+                stages=waits.stages,
+                asked=command if self.world > 1 else None,
+                work=code_path(command.entrypoint, command.payload),
             )
             self.awaiting.add(command.request_id)
             # A prepared request never dispatched must not survive for the generation.
@@ -4170,7 +4175,7 @@ class Executor:
             with (
                 WARNINGS.attempt() as warnings,
                 request_path.serving() as blocking,
-                self._request(command.request_id) as own_memory,
+                self._request(command.request_id, prepared.work) as own_memory,
                 attention.override(self._attention_snapshot(), self._attention_roots(), swap, pin)
                 if pin
                 else contextlib.nullcontext(
@@ -4245,6 +4250,7 @@ class Executor:
                 if (memory := self.host.requests.get(command.request_id)) is not None:
                     # A call that ran out of memory: what its memory learns from.
                     memory.failed = outcome.code in CAPACITY_CODES
+                    memory.completed = outcome.terminal == "succeeded"
         except Exception as exc:
             envelope, outcome = None, classify(exc)
             unwind(exc)
@@ -4272,6 +4278,7 @@ class Executor:
                 self._emit_gemm(record, member)
                 self._emit_lora(record, member)
                 self._emit_compute(record, member)
+            self._emit_fused(record)
             for feature, instead in accel.unavailable(self.device_kind) if self.models else ():
                 record.emit(
                     "log", f"{feature} unavailable on {self.device_kind}", "info", instead=instead
@@ -4304,26 +4311,18 @@ class Executor:
             sparse_kernels = attention.sparse_names(served_attention.totals())
             if sparse_kernels:
                 sparse_name = "+".join(sparse_kernels)
-                # The counts that happened: all six beside these three overrun an observation's
-                # eight fields, which dropped the last (xs-142).
-                record.emit(
-                    "confession",
-                    "attention.sol.calls",
-                    sparse_name,
-                    rank=0,
-                    world=self.world,
-                    dense_reference=_dense(sparse_kernels),
-                    **{kind: n for kind, n in sol_counts.items() if n},
-                )
+                # The counts that happened, in as many rows as an observation's fields take.
+                common: dict[str, Scalar] = {
+                    "rank": 0,
+                    "world": self.world,
+                    "dense_reference": _dense(sparse_kernels),
+                }
+                for row in _fitted(common, {kind: n for kind, n in sol_counts.items() if n}):
+                    record.emit("confession", "attention.sol.calls", sparse_name, **row)
                 for rank, counts in sorted(sol_rank_counts.items()):
-                    record.emit(
-                        "confession",
-                        "attention.sol.calls",
-                        sparse_name,
-                        rank=rank,
-                        world=self.world,
-                        **{kind: n for kind, n in counts.items() if n},
-                    )
+                    common = {"rank": rank, "world": self.world}
+                    for row in _fitted(common, {kind: n for kind, n in counts.items() if n}):
+                        record.emit("confession", "attention.sol.calls", sparse_name, **row)
             # Where this request's Sol kernel came from (h3a-087): loaded from the machine
             # store, waited for behind a builder, or compiled here, and how long each took.
             for row in sol_kernels:
@@ -4499,6 +4498,26 @@ class Executor:
                     "confession", "gemm.lora", bakes.serving, how=bakes.how or "",
                     component=prefix + component, linears=len(bakes.bakes),
                 )  # fmt: skip
+
+    @staticmethod
+    def _emit_fused(record: AuthorAttempt) -> None:
+        """`kernel.fused_rows`: each law's first-call checks this attempt ran (`execution.fused`):
+        per kind (norm or rotation) and law, the sites the kernel serves after theirs and those left
+        as written with the first reason, the worst difference seen as a share of rounding's
+        allowance (1 or less is the same computation), the values compared and the checks' time.
+        Its value: `left` where any was, `recalled` where every site took a verdict kept before
+        (no comparison ran), else `served`. A `kernel.` name, so TensorD keeps it in the run's
+        measurements."""
+        from cozy_runtime.internal.execution import fused
+
+        for kind, law, check in fused.taken():
+            said = "left" if check.left else "recalled" if check.recalled == check.served else "served"
+            record.emit(
+                "confession", "kernel.fused_rows", said,
+                kind=kind, law=law, served=check.served, left=check.left,
+                worst=round(check.worst, 4), values=check.values, ms=round(check.ms, 1),
+                why=check.why,
+            )  # fmt: skip
 
     @staticmethod
     def _emit_compute(record: AuthorAttempt, member: Executor) -> None:
@@ -4937,13 +4956,9 @@ class Executor:
     @staticmethod
     def _emit_attention(record: AuthorAttempt, choices: attention.Applied, name: str) -> None:
         for kernel, artifact in (choices.artifacts or {}).items():
-            record.emit(
-                "confession",
-                "attention.artifact",
-                kernel,
-                selection=name,
-                **artifact,
-            )
+            # A sparse kernel's names its dense and prefix kernels' too (`dense_*`, `prefix_*`).
+            for fitted in _fitted({"selection": name}, artifact):
+                record.emit("confession", "attention.artifact", kernel, **fitted)
         for component, kernels in choices.hosts.items():
             for kernel, sites in kernels.items():
                 record.emit(
@@ -5201,9 +5216,10 @@ class Executor:
         return Device(cast("DeviceType", placed.type), placed.index)  # torch names cuda/cpu/mps
 
     @contextlib.contextmanager
-    def _request(self, request_id: str) -> Iterator[list[GpuMemory]]:
-        """The request's residency scopes and pure cuts. Tensor ownership determines lifetime;
-        its recorded allocator figures are process-wide, not exact per-request allocations."""
+    def _request(self, request_id: str, work: str) -> Iterator[list[GpuMemory]]:
+        """The request's residency scopes and pure cuts, for the function `work`. Tensor ownership
+        determines lifetime; its recorded allocator figures are process-wide, not exact per-request
+        allocations."""
         host, rows = self.host, list[GpuMemory]()
         if host.memory is None or host.execution is None:
             yield rows
@@ -5214,7 +5230,7 @@ class Executor:
         peak: int | None = None
         try:
             with (
-                host.memory.request(request_id) as request,
+                host.memory.request(request_id, work=work) as request,
                 host.execution.serving(request),
             ):
                 host.requests[request_id] = request
@@ -5237,7 +5253,9 @@ class Executor:
         """TensorD's warming: one loaded construction's models at `command.level`, on every GPU
         of a group; the on-demand ones `command.build` names built first, as a call's first read
         of each would build them (cl-1123: a predicted request's, so its first step builds
-        nothing). A TensorFS whose `Map` names none builds none."""
+        nothing), and its LoRAs merged ahead (`Backend.merge_ahead`): a call that comes meanwhile
+        waits for this command, as for any process-wide one, and merges nothing again. A
+        TensorFS whose `Map` names none builds none."""
         if self.poisoned:
             return {"ok": False, "code": "poisoned_generation", "detail": self.poisoned}
         child = self.constructions.get(command.construction)
@@ -5254,7 +5272,14 @@ class Executor:
                     proxy._cozy_build()
             if self.memory is not None:
                 members = [m for m in child.model_executors or [child] if m.backend is not None]
+                # Its LoRAs merged first, at any level, the merged pages to disk (cl-1318).
+                for member in members:
+                    for merged in cast("Backend", member.backend).merge_ahead():
+                        merged["level"] = command.level
+                        print(f"[merge] ahead {json.dumps(merged)}", file=sys.stderr, flush=True)
                 if command.level == "ram":
+                    if self.memory.pages is not None:
+                        self.memory.pages.flush()  # what it merged reaches the disk before its pages go
                     # Map is ordered after every preceding invocation. Join its remaining
                     # consumer streams before retiring owners and returning allocator storage.
                     accel.drain(self.torch, self.device_kind)  # type: ignore[arg-type]  # torch is imported before a request reaches here
@@ -5831,7 +5856,7 @@ def serve(executor: Executor, channel: Channel) -> int:
             reply = _reply(executor, frame)
         if reply is None:
             return _shut(executor, channel)
-        _answer(executor, channel, reply)
+        _send_reply(channel, reply)
 
 
 def _call_thread() -> None:
@@ -5839,16 +5864,6 @@ def _call_thread() -> None:
     own threads from the rest by it (cl-977)."""
     _watchers.native_name(threading.current_thread().name)
     crash.arm()
-
-
-def _answer(executor: Executor, channel: Channel, reply: Reply) -> None:
-    """A reply, and the vigil's line after the device Start's that says it follows (cl-977)."""
-    with channel.sending:
-        _send_reply(channel, reply)
-        if reply.get("descriptor") is True and (line := executor.vigil_line) is not None:
-            executor.vigil_line = None
-            channel.send_descriptor(line)
-            line.close()
 
 
 def _shut(executor: Executor, channel: Channel) -> int:
@@ -5877,7 +5892,7 @@ def _serve(executor: Executor, frame: Frame, turn: contextlib.AbstractContextMan
                 os._exit(code)
             if frame.get("cmd") in {"invoke", "map"} and call:
                 executor.mux.forget(call)
-            _answer(executor, executor.channel, {**reply, "request_id": call} if call else reply)
+            _send_reply(executor.channel, {**reply, "request_id": call} if call else reply)
     except BaseException as exc:
         if call in _TOLD:  # its traceback is in its own log (`Executor._call`)
             print(f"call {call} ended this executor: {type(exc).__name__}", file=sys.stderr)

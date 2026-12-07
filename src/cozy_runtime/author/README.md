@@ -118,13 +118,69 @@ def generate(ctx: Context, payload: Request, model: Flow, upsampler: Upsampler, 
   request when the package is read: a field that isn't there refuses the package.
 - A model argument with a rule is built when the function first reads it. One with no rule is
   always needed.
-- A function that loads no model and calls others names a function it calls:
+- A function that calls others names a function it calls:
   `needs={"edit_segment": "request.plate != null"}`.
+- A LoRA a function applies through a call is a `Weights` argument with a default, so a
+  request can replace it. Its rule says which requests fetch it, and the call takes it by its
+  `ref`:
+
+  ```python
+  @app.entrypoint(defaults={"depth": "patil/depth-control@0.1.0"},
+                  needs={"depth": 'request.control.exists(c, c.kind == "depth")'})
+  async def generate(ctx: Context, payload: Request, depth: Weights) -> Result:
+      return await call(control, payload, models={"model": ModelChoice(lora=(Lora(depth.ref),))})
+  ```
+
+  A string field of another package's request takes `depth.ref` too. A request its rule rules out
+  binds it nothing and starts all the same; reading it then refuses (`model_ruled_out`).
 - Err toward true: a rule that is true for a request that doesn't read the model only fetches
   too much. One that is false for a request that does read it makes that request wait for the
   download when it reads it, and the run warns.
 - `ctx.need("edit_model")`: what only the run itself learns. The fetch starts at once, ahead of
   every other download, while the function goes on.
+
+## What a request costs
+
+Say what a request's cost depends on, and how, beside `needs=`. The planner computes it with the
+models a request needs, from the request alone, on every machine it might send it to:
+
+```python
+@app.tool(label="Shot", named="shot", needs=_SHOT_NEEDS, estimate={
+    "size": {"seconds": "sum(request.beats.map(b, double(b.duration)))",
+             "steps": "request.turbo ? 8.0 : 40.0"},
+    "ms": "measured(machine).warm_ms * pow(size.seconds / measured(machine).request.seconds, 1.05)"
+          " * size.steps / 8.0",
+})
+```
+
+- `size`: each variable a request's cost depends on, named freely, one CEL number over `request`,
+  0 or more: 0 is a switch off (`"rewrite": "request.prompt_upsampling ? 1.0 : 0.0"`), which
+  `measured` matches before any other variable and no ratio scales by.
+  A run's record keeps them as its size; `cozy package benchmarks` writes them as its rows'
+  `request`. One that gives no number for a request is left out, and the run says so once.
+- `ms`, `cold_ms`, `peak_device_bytes`, `peak_host_bytes`: optional CEL numbers over `request`,
+  `size` and `machine` (`gpu`, `gpus`, `memory_bytes`, `lane`, `cpu`, `cores`, `threads`). They
+  call these helpers:
+  - `measured(machine)`: the package's own `benchmarks.json` row for that machine: `warm_ms`,
+    `cold_ms`, `peak_device_bytes`, `peak_host_bytes`, `budget_bytes`, `request` (its size), `gpu`,
+    `lane`, `scale`. The row of that card nearest the request; for a card with none, another
+    card's, its times scaled by how the two compare; on a card smaller than the row's peak, the
+    row measured under the memory budget nearest at or below it; with no GPU, the CPU row.
+    `measured(machine, "generate")` reads another function's rows; `measured(machine, "x", {...})`
+    gives that map until a row of `x` exists (a placeholder).
+  - `pow(x, y)`, `sum(list)`, `min(...)`, `max(...)`.
+  - `words(text)`: how many words a text has, as whitespace parts them; `size` may call it too
+    (`"prompt_words": "words(request.instructions.text)"`).
+- No `ms`: the platform's default, the nearest row scaled. A machine's past runs scale to a
+  request's size as its rows do: by `ms` at both sizes, else by each variable's exponent fitted
+  over the rows. With nothing measured relating to a machine, its time there is unknown. No
+  `size`: the request's `megapixels` (or `width` by `height`), `frames`, `steps`, `tokens` and
+  every `duration` summed.
+- Every number in `size`, `machine` and a row is a double: `request.steps` is a whole number, so
+  write `double(request.steps)` beside them. `cozy` checks each expression when it reads the
+  package: a field that isn't there, a mixed whole number, or one that gives no number refuses it
+  at describe and publish. A run of a package read otherwise only says so, once, and is sized and
+  timed as if it declared none.
 
 ## Optional
 

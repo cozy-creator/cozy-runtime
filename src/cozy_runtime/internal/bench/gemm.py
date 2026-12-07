@@ -5,8 +5,6 @@ linear with, timed at our packages' real shapes beside the pick the Runtime's ru
 - `speed`: per shape, every candidate of every lane in one interleaved set, a sample of each a round. A `gemm:` candidate multiplies
   an operand already quantized (as a block's shared quantize hands it); a `linear:` one starts from the bf16 rows.
   Each tile's output is held to the rule's, bit for bit, on its first and last rows (`same_bits`).
-- `tiles`: two of the Runtime's Triton kernels (nvfp4's weight decode and its GEMV) over tile settings that leave every
-  output bit as it is: does one card of a class want another tile than its sibling?
 Operands are random and seeded; the pod's clocks are TensorD's NVML reads of the call, in its record."""
 
 from __future__ import annotations
@@ -14,20 +12,33 @@ from __future__ import annotations
 import math
 import random
 import statistics
+import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from types import ModuleType
-from typing import TypedDict
+from typing import TypedDict, cast
 
+import tensorfs.varena.torch as vt
 import torch
 
 import cozy_runtime
 from cozy_runtime import _build_provenance
-from cozy_runtime.author import Context
 from cozy_runtime.accel.kernels import Launch
-from cozy_runtime.internal import arch, attention, int8_linear, nvfp4_linear, prebuilt, triton_kernels
+from cozy_runtime.author import Context
+from cozy_runtime.internal import (
+    arch,
+    attention,
+    ggml_linear,
+    int8_linear,
+    kernel_ready,
+    nvfp4_linear,
+    prebuilt,
+    triton_kernels,
+)
 from cozy_runtime.internal.bench.attention import _device, _quantiles, _timed, _warm
+from cozy_runtime.internal.encoding import ggml_types
 from cozy_runtime.internal.encoding.formats import CONVROT_GROUP
 
 BF16 = torch.bfloat16
@@ -40,7 +51,9 @@ _MAX_REPS = 64
 _FLUSH_BYTES = 256 << 20
 #: Rows held bit for bit at each end of an output: a tile's sums are its own, whatever the row.
 _EDGE = 2048
-LANES = ("bf16", "int8", "fp8", "nvfp4", "w4a8")
+LANES = ("bf16", "int8", "fp8", "nvfp4", "w4a8", "ggml")
+#: The ggml block types the `ggml` lane times: Q8_0 and Q4_K_M's.
+GGML_TYPES = ("ggml.q8_0", "ggml.q4_k", "ggml.q5_k", "ggml.q6_k")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +100,17 @@ SHAPES: tuple[Shape, ...] = (
         Shape(f"lm-m{m}", site, m, n, k, 64)
         for m in (1, 16, 256)
         for site, n, k in (("qkv", 10240, 5120), ("o", 5120, 8192), ("up", 51200, 5120), ("down", 5120, 25600))
+    ),
+    # xs-213's kernel parity with llama.cpp: Qwen3.5-9B's and Qwen3.8-27B's linears (a gated-delta layer's QKV and
+    # out projections, the MLP's up and down, the LM head) at a decoded token, a few-row step, a batch and a prefill.
+    *(
+        Shape(f"{model}-m{m}", site, m, n, k, 1)
+        for m in (1, 8, 32, 512)
+        for model, sites in (
+            ("q35-9b", (("qkv", 8192, 4096), ("out", 4096, 4096), ("up", 12288, 4096), ("down", 4096, 12288), ("head", 248320, 4096))),
+            ("q38-27b", (("qkv", 10240, 5120), ("out", 5120, 6144), ("up", 17408, 5120), ("down", 5120, 17408), ("head", 248320, 5120))),
+        )
+        for site, n, k in sites
     ),
 )  # fmt: skip
 
@@ -329,8 +353,193 @@ def _w4a8(x: torch.Tensor, s: Shape, g: torch.Generator, card: Card) -> tuple[di
     return calls, {"gemm": "w4a8-gemm:prebuilt", "linear": "w4a8-linear:prebuilt"}
 
 
+def _ggml(x: torch.Tensor, s: Shape, g: torch.Generator, card: Card) -> tuple[dict[str, Call], dict[str, str]]:
+    """llama.cpp's matmul of each block type from f32 rows, as llama.cpp's MUL_MAT takes them (q8_1 quantize and
+    kernel), and the leaf's whole path from bf16 rows; the rule's kernel (mmvq, mmq_few, mmq) per type. Random blocks:
+    the kernels' time does not depend on the values."""
+    from cozy_runtime._kernels import _ggml as ops
+
+    rows = x.float()
+    calls: dict[str, Call] = {}
+    rules: dict[str, str] = {"gemm": "", "linear": ""}
+    for scheme in GGML_TYPES:
+        name = scheme.removeprefix("ggml.")
+        n, size = ggml_types.STRUCTS[name]
+        blocks = torch.randint(0, 256, (s.n, s.k // n, size), generator=g, device="cuda:0", dtype=torch.uint8)
+        matmul = partial(ggml_linear.matmul, ops, torch, rows, blocks, scheme, s.n)
+        rules[f"ordered:{name}"] = _ordered(matmul)
+        # The leaf's production path: bf16 rows, quantized to q8_1 as they are (`matmul`'s other branches).
+        rules[f"ordered-linear:{name}"] = _ordered(partial(ggml_linear.matmul, ops, torch, x, blocks, scheme, s.n))
+        if ggml_linear.kernel(torch, 0, scheme, s.k, s.n, s.m, blocks) == "mmvq":
+            # Sibling linears' path: one q8_1 quantize of the bf16 rows, then MMVQ over it.
+            rules[f"ordered-quantized:{name}"] = _ordered_quantized(x, blocks, scheme, s.n)
+        if (threaded := _threads(ops, scheme, s.n, s.k)) is not None:
+            rules[f"ordered-threads:{name}"] = threaded
+        calls[f"ggml-matmul{GGML_GRAPHED}:{name}"] = _graphed(matmul)
+        calls[f"ggml-linear{GGML_GRAPHED}:{name}"] = _graphed(partial(_ggml_linear, ops, x, blocks, scheme, s.n))
+        rules[f"kernel:{name}"] = ggml_linear.kernel(torch, 0, scheme, s.k, s.n, s.m, blocks)
+    if card.ops is not None and card.row.int8 and s.k % CONVROT_GROUP == 0:
+        # Our own 8-bit linear at the same rows, graphed alike: int8.convrot's GEMV (its rotation fused) beside MMVQ.
+        data = torch.randint(-127, 128, (s.n, s.k), generator=g, device="cuda:0", dtype=torch.int8)
+        scale = _rand(g, s.n, scale=1e-3, add=5e-4)
+        calls[f"ggml-int8{GGML_GRAPHED}:convrot"] = _graphed(partial(card.ops.int8_linear, x, data, scale, None, BF16))
+    return calls, rules
+
+
+#: A ggml call is this many back-to-back matmuls replayed from one CUDA graph, as test-backend-ops times one op back
+#: to back in one graph: what is timed is the GPU's, not Python's launch.
+GGML_GRAPHED = 16
+
+
+def _said(exc: BaseException) -> str:
+    """A refusal as recorded: its head and its tail. A ggml call's error carries its callback's whole traceback, whose last
+    line is the exception (44536379975 kept 400 characters of the head and lost it)."""
+    said = f"{type(exc).__name__}: {exc}"
+    return said if len(said) <= 400 else f"{said[:150]} … {said[-250:]}"
+
+
+def _graphed(call: Call) -> Call:
+    first = call()  # its kernels verified and their shared memory raised, before the recording
+    torch.cuda.synchronize()
+    # Its pool holds the recorded calls' outputs and temporaries: sized by them, not by the process's peak, so a shape's
+    # graphs don't each reserve the largest weight's room (44433805701: "CUDA capacity exhausted allocating 3.7 GB").
+    out = first.numel() * first.element_size() if isinstance(first, torch.Tensor) else 0
+    del first
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        call()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with vt.graph(graph, reserve_bytes=(GGML_GRAPHED + 1) * out + (256 << 20)):  # varena refuses a raw torch.cuda.graph
+        outs = [call() for _ in range(GGML_GRAPHED)]
+    # The replay reads `call`'s inputs and writes its outputs by raw pointer: both live as long as it does. Dropped, varena
+    # unmapped their pages and the replay faulted (Xid 31: 44416217064, 44420479065).
+    return partial(_replay, graph, [call, outs])
+
+
+def _replay(graph: torch.cuda.CUDAGraph, held: list[object]) -> None:
+    """`graph` replayed; `held`, what it reads and writes, kept alive with it."""
+    graph.replay()
+
+
+def _ordered(call: Call) -> str:
+    """Whether a read on torch's default stream queued right after `call`, with no sync, sees its output bit for bit
+    (xs-213: ggml launched on a stream of its own when the caller's was the legacy default one). The reference is read
+    after a sync, and every output is overwritten with NaN before it is freed: the allocator hands the next call the
+    same block, so a read that beats the kernel sees NaN, never the last call's identical answer."""
+    with torch.cuda.stream(torch.cuda.default_stream()):
+        first = cast("torch.Tensor", call())
+        torch.cuda.synchronize()
+        want = first.clone()
+        first.fill_(float("nan"))
+        del first
+        torch.cuda.synchronize()
+        for _ in range(4):
+            out = cast("torch.Tensor", call())
+            got = out.clone()
+            torch.cuda.synchronize()
+            same = torch.equal(got.view(torch.int32), want.view(torch.int32))
+            out.fill_(float("nan"))
+            got.fill_(float("nan"))
+            del out, got
+            torch.cuda.synchronize()
+            if not same:
+                return "false"
+    return "true"
+
+
+def _ordered_quantized(x: torch.Tensor, blocks: torch.Tensor, scheme: str, n: int) -> str:
+    """`_ordered` over the leaf's shared q8_1 path (`ggml_linear.products`: `_ggml.quantize`, then `matmul_quantized`)
+    from bf16 rows. Its module is the leaf's, waited for here as a request that names its kernel waits for it
+    (`bench.ggml_ordered`)."""
+    try:
+        kernel_ready.wait(f"{ggml_linear.OP} cuda:0", partial(ggml_linear._verified, torch, 0))
+        return _ordered(partial(_shared_q8_1, x, blocks, scheme, n))
+    except Exception as exc:  # recorded: the release gate fails any ordered row that is not true
+        return f"false: {_said(exc)}"
+
+
+def _shared_q8_1(x: torch.Tensor, blocks: torch.Tensor, scheme: str, n: int) -> torch.Tensor:
+    made = ggml_linear.products(torch, x, [(blocks, scheme, n)])
+    if made is None:
+        raise RuntimeError(f"ggml_linear.products declined {scheme} at {x.shape[0]} rows")
+    return made[0]
+
+
+#: The two-thread cell: rounds of calls a thread, at most, and the bytes it holds, at most (both threads' inputs and
+#: outputs, wanted and got), within a quarter of the card's free memory.
+_THREAD_ROUNDS = 32
+_THREAD_BYTES = 512 << 20
+
+
+def _threads(ops: ModuleType, scheme: str, n: int, k: int) -> str | None:
+    """Whether two threads' ggml matmuls on one GPU, each thread on its own stream and both at once, give every output
+    bit for bit as the same calls made one after another on one thread do (xs-213: `Call` kept one context per device,
+    and a call's `allocate` runs Python, where the interpreter switches threads, so the other thread's call could
+    overwrite or null this call's stream). Every call takes temporaries from `allocate`: bf16 rows where ggml's rule
+    takes few-row MMQ (their widened copy, after which ggml reads the context's stream) and f32 rows through MMQ (their
+    q8_1 copy), in turns, with no sync until a thread's last. Real blocks (one encoded 64-row tile, repeated), so an
+    output read early or made from another call's rows differs. None where neither kernel serves this weight here, or
+    where the card can't hold two rounds beside the bench's operands (44602394914: a 3080's 9B head, out of memory)."""
+    g = torch.Generator(device="cuda:0").manual_seed(213)
+    tile = ggml_linear.encode(torch, scheme, _rand(g, 64, k, scale=0.1, add=-0.05).cpu())
+    blocks = tile.to("cuda:0").repeat(-(-n // 64), 1, 1)[:n].contiguous()
+    paths: list[tuple[int, torch.dtype]] = []
+    for kind, dtype, ms in (("mmq_few", BF16, (16, 8)), ("mmq", torch.float32, (64, 32))):
+        m = next((m for m in ms if ggml_linear.kernel(torch, 0, scheme, k, n, m, blocks) == kind), 0)
+        if m:
+            paths.append((m, dtype))
+    if not paths:
+        return None
+    held = 2 * sum(2 * 4 * m * n + m * k * (2 if dtype == BF16 else 4) for m, dtype in paths)  # a round, both threads
+    rounds = min(_THREAD_ROUNDS, min(_THREAD_BYTES, torch.cuda.mem_get_info(0)[0] // 4) // held)
+    if rounds < 2:
+        return None
+    inputs = [[_rand(g, m, k, scale=2.0, add=-1.0).to(dtype) for _ in range(rounds) for m, dtype in paths] for _ in range(2)]
+
+    def run(xs: list[torch.Tensor]) -> list[torch.Tensor]:
+        return [ggml_linear.matmul(ops, torch, x, blocks, scheme, n) for x in xs]
+
+    want = [run(xs) for xs in inputs]
+    torch.cuda.synchronize()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    start = threading.Barrier(2, timeout=60)
+    same = [False, False]
+    failed: list[str] = []
+
+    def thread(t: int) -> None:
+        try:
+            with torch.cuda.stream(streams[t]):
+                start.wait()
+                got = run(inputs[t])
+                streams[t].synchronize()
+                same[t] = all(torch.equal(a.view(torch.int32), b.view(torch.int32)) for a, b in zip(got, want[t], strict=True))
+        except Exception as exc:  # the cell's finding
+            failed.append(_said(exc))
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # the interpreter hands the GIL over as often as it can
+    try:
+        workers = [threading.Thread(target=thread, args=(t,)) for t in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+    finally:
+        sys.setswitchinterval(interval)
+    torch.cuda.synchronize()
+    if failed:
+        return f"false: {failed[0]}"
+    return "true" if all(same) else "false"
+
+
+def _ggml_linear(ops: ModuleType, x: torch.Tensor, blocks: torch.Tensor, scheme: str, n: int) -> torch.Tensor:
+    return ggml_linear.matmul(ops, torch, x, blocks, scheme, n).to(BF16)
+
+
 BUILDERS: dict[str, Callable[[torch.Tensor, Shape, torch.Generator, Card], tuple[dict[str, Call], dict[str, str]]]] = {
-    "bf16": _bf16, "int8": _int8, "fp8": _fp8, "nvfp4": _nvfp4, "w4a8": _w4a8,
+    "bf16": _bf16, "int8": _int8, "fp8": _fp8, "nvfp4": _nvfp4, "w4a8": _w4a8, "ggml": _ggml,
 }  # fmt: skip
 
 
@@ -342,6 +551,10 @@ def _admits(lane: str, s: Shape, card: Card) -> str:
         return "no fp8 tensor cores"
     if lane == "nvfp4" and s.k % 16:
         return f"K {s.k} is not whole 16-blocks"
+    if lane == "ggml":
+        return ggml_linear.carried(card.inventory["sm"]) or (
+            f"K {s.k} is not whole {ggml_linear.ROW_PADDING}-column chunks" if s.k % ggml_linear.ROW_PADDING else ""
+        )
     return ""
 
 
@@ -411,7 +624,7 @@ def speed(lanes: list[str], wanted: list[str], seed: int, ctx: Context) -> Speed
             try:
                 found, rules[lane] = BUILDERS[lane](x, s, g, card)
             except Exception as exc:  # noqa: BLE001 - a lane that cannot build here is this card's finding
-                refused[lane] = f"{type(exc).__name__}: {exc}"[:400]
+                refused[lane] = _said(exc)
                 continue
             calls |= found
         # The first call of each: a tile the card's table does not hold, or a shape it refuses, leaves the set.
@@ -423,7 +636,7 @@ def speed(lanes: list[str], wanted: list[str], seed: int, ctx: Context) -> Speed
                 out = call()
                 torch.cuda.synchronize()
             except Exception as exc:  # noqa: BLE001 - recorded, and the set goes on without it
-                refused[name] = f"{type(exc).__name__}: {exc}"[:300]
+                refused[name] = _said(exc)
                 continue
             live[name] = call
             lane = name.split("-", 1)[0]
@@ -436,6 +649,8 @@ def speed(lanes: list[str], wanted: list[str], seed: int, ctx: Context) -> Speed
             del out
         weight_bytes = s.n * s.k * 2
         fits = weight_bytes <= int(torch.cuda.get_device_properties(0).L2_cache_size)
+        # ggml's alone run back to back with no flush, as test-backend-ops runs llama.cpp's: the same measure.
+        fits = fits and not all(name.startswith("ggml-") for name in live)
         times = _interleaved(live, flush if fits else None)
         results.append({
             "id": s.id, "model": s.model, "site": s.site, "m": s.m, "n": s.n, "k": s.k, "calls": s.calls,
@@ -484,99 +699,3 @@ def calibrate() -> Calibration:
         "tflops_p10": round(flops / gemm[int(0.9 * (len(gemm) - 1))] / 1e9, 1),
         "gbps": round(2 * (512 << 20) / copy / 1e6, 1),
     }
-
-
-# ---- Triton tiles that keep every bit
-
-
-class TileResult(TypedDict):
-    kernel: str
-    n: int
-    k: int
-    m: int
-    default: str
-    times: dict[str, Timed]
-    same_bits: dict[str, bool]
-    refused: dict[str, str]
-
-
-class Tiles(TypedDict):
-    inventory: Inventory
-    kernels: list[TileResult]
-
-
-#: nvfp4 weights (N, K) of the shapes above.
-TILE_WEIGHTS = ((28672, 5376), (5376, 14336), (7168, 5376), (12288, 4096), (4096, 12288), (18432, 3072), (3072, 9216))
-
-
-def _cdiv(a: int, b: int) -> int:
-    return -(-a // b)
-
-
-def tiles(seed: int, ctx: Context) -> Tiles:
-    """nvfp4's `_dequant` over BLOCK_N x BLOCK_K x warps (an elementwise decode: every tile writes the same bits), and
-    its `_gemv` over BLOCK_N x warps at 1 and 16 rows (each row's K order is BLOCK_W's, held at the Runtime's 32)."""
-    card = _card()
-    flush = torch.empty(_FLUSH_BYTES, dtype=torch.uint8, device="cuda:0")
-    found: list[TileResult] = []
-    total = len(TILE_WEIGHTS) * 3
-    for at, (n, k) in enumerate(TILE_WEIGHTS):
-        g = torch.Generator(device="cuda:0").manual_seed(seed + at)
-        weight, _, blocked, second = nvfp4_linear._probe_weight(torch, g, "cuda:0", n, k)
-        scales, col_tiles = blocked.view(torch.uint8), int(blocked.shape[1]) // 4
-        decoded = torch.empty(n, k, dtype=BF16, device="cuda:0")
-
-        def dequant(bn: int, bk: int, warps: int) -> torch.Tensor:
-            nvfp4_linear._dequant[(_cdiv(n, bn), _cdiv(k, bk))](
-                weight, scales, second, decoded, n, k, col_tiles, BLOCK_N=bn, BLOCK_K=bk, num_warps=warps
-            )
-            return decoded
-
-        configs: dict[str, Call] = {}
-        for bn, bk, w in ((bn, bk, w) for bn in (32, 64, 128) for bk in (64, 128, 256) for w in (2, 4, 8)):
-            configs[f"n{bn}-k{bk}-w{w}"] = partial(dequant, bn, bk, w)
-        default = f"n{nvfp4_linear.DECODE_N}-k{nvfp4_linear.DECODE_K}-w4"
-        found.append(_tile_set("dequant", n, k, 0, default, configs, flush))
-        ctx.progress(at * 3, total)
-        words = weight.view(torch.int32)
-        for i, m in enumerate((1, 16)):
-            x = torch.randn(m, k, generator=g, device="cuda:0", dtype=torch.float32).to(BF16)
-            out = torch.empty(m, n, dtype=BF16, device="cuda:0")
-            span = _cdiv(k, 8 * nvfp4_linear.GEMV_W) * 8 * nvfp4_linear.GEMV_W
-
-            def gemv(bn: int, warps: int, x: torch.Tensor = x, out: torch.Tensor = out, m: int = m) -> torch.Tensor:
-                nvfp4_linear._gemv[(_cdiv(n, bn), 1, 1)](
-                    x, words, scales, second, out, m, n, k, col_tiles, span,
-                    BLOCK_N=bn, BLOCK_W=nvfp4_linear.GEMV_W, SPLIT=0, num_warps=warps,
-                )  # fmt: skip
-                return out
-
-            configs = {}
-            for bn, w in ((bn, w) for bn in (32, 64, 128) for w in (4, 8)):
-                configs[f"n{bn}-w{w}"] = partial(gemv, bn, w)
-            found.append(_tile_set("gemv", n, k, m, f"n{nvfp4_linear.GEMV_N}-w8", configs, flush))
-            ctx.progress(at * 3 + 1 + i, total)
-        torch.cuda.empty_cache()
-    return {"inventory": card.inventory, "kernels": found}
-
-
-def _tile_set(kernel: str, n: int, k: int, m: int, default: str, configs: dict[str, Call], flush: torch.Tensor) -> TileResult:
-    live: dict[str, Call] = {}
-    refused: dict[str, str] = {}
-    same: dict[str, bool] = {}
-    want: torch.Tensor | None = None
-    for name in [default, *(c for c in configs if c != default)]:
-        try:
-            got = configs[name]()
-            torch.cuda.synchronize()
-        except Exception as exc:  # noqa: BLE001 - a tile this kernel cannot take here is recorded
-            refused[name] = f"{type(exc).__name__}: {exc}"[:300]
-            continue
-        live[name] = configs[name]
-        if isinstance(got, torch.Tensor):
-            if want is None:
-                want = got.clone()
-            else:
-                same[name] = torch.equal(got, want)
-    return {"kernel": kernel, "n": n, "k": k, "m": m, "default": default,
-            "times": _interleaved(live, flush), "same_bits": same, "refused": refused}  # fmt: skip

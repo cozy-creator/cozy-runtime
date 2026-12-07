@@ -9,28 +9,34 @@ The prompt prefills through the model's own forward into a static cache: keys an
 buffers, and a linear-attention layer's conv and recurrent state, which are fixed already. Every
 later token is one replay of a CUDA graph of the one-token step, captured per (batch, window):
 the window is the attention length, a power of two that grows with the sequence. The step picks
-its token on the GPU (greedy, or sampled at a temperature and top-p from a seed, with an optional
-presence penalty), writes it where the next step reads it and advances its own positions, so
+its token on the GPU, writes it where the next step reads it and advances its own positions, so
 replays queue back to back and the host reads the stop flag a few steps behind.
 
-A sampled token is a Gumbel-max draw: the argmax, over the top-p nucleus, of the scores over the
-temperature plus Gumbel noise hashed from (seed, the token's index, the vocabulary entry). A
-draw depends only on its own row's scores, seed and position, so it replays inside a graph, does
-not depend on what else is in the batch, and a drafted token is verified exactly as a greedy
-one. Temperature 0 is the plain argmax.
+A token is picked as vLLM 0.19.1's sampler picks it (`cozy_runtime.sampling`): bans (`allowed`,
+`no_repeat_ngram`), then the penalties, then the argmax at temperature 0, else a draw after the
+temperature, min-p, top-k and top-p from noise hashed from (seed, the token's index, the vocabulary
+entry). A draw depends only on its own row's scores, seed and position, so it replays inside a
+graph and does not depend on what else is in the batch; a drafted token is kept only where it is
+the token the model draws there with the same noise, so a drafted call draws from the same
+distribution as a plain one. Neither repeats bit for bit on every GPU: the verify pass rounds
+otherwise than the one-token step, which can turn a near tie (greedy Qwen3.5-9B split at a margin of
+0.125), and two plain sampled calls at one seed have split on a 4090 while greedy calls and eager
+forwards repeated exactly (cr-346).
 
-A cached graph keeps only its weights' addresses; a driver's lease (`_hold`) brings their pages
-back. Offload retires the graph before those addresses change; a later call can refill and capture
-anew. If the full set cannot be prepared before execution, the call uses Transformers' loop. A
-call's keys and state for its prompt and `max_new_tokens`, sized from the config, and the graphs'
-pool are decided before its prefill (`_Engine._enter`): allocated or mapped then, else it waits for
-decoding rows to leave. Running short never ends a call while a lever remains: graphs whose pool
-has no room go (decode runs eagerly, captured again where room allows), a draft head's keys go,
-and slots or a prefill that still do not fit beside the leased weights decode through
-Transformers' loop, its weights streamed and its cache only as long as its tokens. Short is one
-rule for every such lever (`_short_of_room`): an allocation refused, or a native refusal
-(`DoesNotFit`). Only slots larger than the whole card are `DoesNotFit` up front, naming what would
-fit. Errors after execution starts are final; package code is never restarted.
+A step key's first step runs eagerly with nothing leased, its weights entering as any forward's
+do, and is measured. Its graph is admitted (`_Judge`) only where the weights it reads, its pool,
+what is live, one more eager step and its check's copies fit the card; otherwise the key stays
+eager, and the record says why with the numbers. The lease belongs to an admitted graph alone
+(`_lease`): taken for its capture and replays, let go before any eager step and any prefill. A
+cached graph keeps only its weights' addresses; its lease brings their pages back. Offload retires
+the graph before those addresses change; a later call can refill and capture anew. If the decode
+set cannot be prepared at all, the call uses Transformers' loop. A call's keys and state for its
+prompt and `max_new_tokens`, sized from the config, are decided before its prefill
+(`_Engine._enter`): allocated then, else it waits for decoding rows to leave. A draft head's keys,
+or slots or a prefill that still do not fit, decode through Transformers' loop, its weights
+streamed and its cache only as long as its tokens (`_short_of_room`: an allocation refused, or a
+native refusal, `DoesNotFit`). Only slots larger than the whole card are `DoesNotFit` up front,
+naming what would fit. Errors after execution starts are final; package code is never restarted.
 On a CPU, or after a safe capture refusal (a run warning), the same step runs eagerly. A model this
 does not serve (a layer type other than full or linear attention, an attention other than SDPA or
 eager, a generation config that adds logits processors) generates through Transformers, said once.
@@ -43,7 +49,8 @@ the mask after it is written.
 
 With a `draft` (a model's multi-token-prediction head) a step drafts `DEPTH` tokens, the model
 verifies them and the token after them in one pass, and the step keeps the prefix the model
-agrees with and the model's own token after it: the greedy tokens the model alone gives, one to
+agrees with and the model's own token after it: the tokens the model alone gives, greedy or drawn
+(each draft is drawn with the noise the model's token at its index is drawn with), one to
 `DEPTH + 1` of them a replay. Keys past the kept prefix are masked and overwritten, and every
 linear-attention layer's state goes back to the kept prefix's end (the pass keeps its state
 after each token).
@@ -58,7 +65,7 @@ import sys
 import threading
 import time
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import partial
@@ -74,10 +81,12 @@ from cozy_runtime.author._errors import Cancelled, DoesNotFit, Fault, fault, is_
 from cozy_runtime.author._model import LANDED, PLACED, WARNINGS, Building, Yielded, recovered
 from cozy_runtime.author._services import counting, stage_tokens
 from cozy_runtime import graphs as _graphs
+from cozy_runtime import sampling as sampler
 from cozy_runtime.graphs import (
     BYPASS,
     DECODERS,
     _measured,
+    _OverCard,
     capture,
     capture_domain,
     close_pool,
@@ -97,6 +106,8 @@ if TYPE_CHECKING:
     from torch.utils.hooks import RemovableHandle
     from transformers import PreTrainedConfig, PreTrainedModel
     from transformers.cache_utils import CacheLayerMixin, LinearAttentionCacheLayerMixin
+
+    from tensorfs.varena._facts import Room
 
     from cozy_runtime.author._model import Residency, WarningRow
     from cozy_runtime.graphs.domain import Domain
@@ -197,11 +208,97 @@ _PROCESSORS: dict[str, tuple[object, ...]] = {
 class Constraint(Protocol):
     """What may follow a row's tokens (`generate`'s `allowed`), an outlines Guide's shape."""
 
-    def allowed(self, tokens: Sequence[int]) -> Sequence[int]:
-        """The ids that may follow `tokens`, one row's generated ids (its prompt excluded); once
-        the grammar is complete, its stop token. Pure in `tokens`: a draft is checked as
-        `allowed(prefix + draft[:k])` for each k, with nothing to undo."""
+    def allowed(self, tokens: Sequence[int]) -> Sequence[int] | torch.Tensor | None:
+        """The ids that may follow `tokens`, one row's generated ids (its prompt excluded), or
+        None for any token; once the grammar is complete, its stop token. Ids as a sequence or a
+        1-d host tensor; one returned again for the same tokens is read once (`_Engine._permit`).
+        Pure in `tokens`: a draft is checked as `allowed(prefix + draft[:k])` for each k, with
+        nothing to undo."""
         ...
+
+
+class After:
+    """`then`, from just after a row's first `marker` (a token id, or ids in a row) on, asked about
+    the tokens after it; any token before it (a thinking model's thought free, its answer held to
+    a grammar: vLLM's structured output under a reasoning parser)."""
+
+    def __init__(self, marker: int | Sequence[int], then: Constraint) -> None:
+        self.marker = [marker] if isinstance(marker, int) else [int(t) for t in marker]
+        self.then = then
+
+    def allowed(self, tokens: Sequence[int]) -> Sequence[int] | torch.Tensor | None:
+        held, first, n = list(tokens), self.marker[0], len(self.marker)
+        at = 0
+        while True:
+            try:
+                at = held.index(first, at)
+            except ValueError:
+                return None
+            if held[at : at + n] == self.marker:
+                return self.then.allowed(held[at + n :])
+            at += 1
+
+
+class Index(Protocol):
+    """An outlines-core `Index`'s shape (it ships no types): a language compiled over a
+    vocabulary, as states and the tokens each may take."""
+
+    def get_initial_state(self) -> int: ...
+
+    def get_next_state(self, state: int, token: int) -> int | None: ...
+
+    def get_allowed_tokens(self, state: int) -> Sequence[int] | None: ...
+
+
+class Grammar:
+    """An outlines-core `Index` (a JSON schema or regex compiled over a tokenizer's vocabulary) as
+    a `Constraint`: the tokens its language may take after `tokens`. It keeps the states of the
+    prefixes it was asked about lately (`PREFIXES`: every row's that shares it, and their drafts'),
+    so a row's next token costs one transition, and the allowed ids of the states it met lately
+    (`STATES`) as one host tensor each, so a step builds none."""
+
+    #: prefixes whose state it keeps, the latest asked
+    PREFIXES = 256
+    #: states whose allowed ids it keeps, the latest asked
+    STATES = 32
+    #: how many tokens back from a prefix it looks for a kept one before reading it from the start
+    BACK = 16
+
+    def __init__(self, index: Index) -> None:
+        self.index = index
+        self.states: OrderedDict[tuple[int, ...], int] = OrderedDict()
+        self.ids: OrderedDict[int, torch.Tensor] = OrderedDict()
+
+    def allowed(self, tokens: Sequence[int]) -> torch.Tensor:
+        held = tuple(tokens)
+        done, state = 0, self.index.get_initial_state()
+        for cut in range(len(held), max(len(held) - self.BACK, 0), -1):
+            kept = self.states.get(held[:cut])
+            if kept is not None:
+                done, state = cut, kept
+                break
+        for token in held[done:]:
+            following = self.index.get_next_state(state, token)
+            if following is None:
+                raise ValueError(f"token {token} is outside the grammar")
+            state = following
+        _keep(self.states, held, state, self.PREFIXES)
+        ids = self.ids.get(state)
+        if ids is None:
+            said = self.index.get_allowed_tokens(state)
+            if said is None:
+                raise ValueError(f"state {state} is outside the grammar")
+            ids = torch.tensor(list(said), dtype=torch.long)
+        _keep(self.ids, state, ids, self.STATES)
+        return ids
+
+
+def _keep[K, V](kept: OrderedDict[K, V], key: K, value: V, most: int) -> None:
+    """`key` as `kept`'s latest, at most `most` of them."""
+    kept[key] = value
+    kept.move_to_end(key)
+    while len(kept) > most:
+        kept.popitem(last=False)
 
 
 class _Decoder(Protocol):
@@ -248,17 +345,6 @@ def _lm(model: PreTrainedModel) -> _Generating:
     return cast("_Generating", model)  # cast: `generate` serves causal LMs (GenerationMixin's)
 
 
-#: The room a decode step takes beside its held weights: its live tensors, graph pool and one
-#: eager step. Qwen3.6 measured: 27B int8 on a 5090 0.8 GiB live + 1.3 GiB pool, out of memory
-#: with 2.2 GiB left (44080295662); 27B w4a8 on a 4090 1.1 + 0.6, out at 1.9 (44077054825);
-#: 35B-A3B on an A6000 0.4 + 0.9, out at 1.3 (cl-1119).
-STEP_ROOM = 5 << 29
-
-
-class NoStepRoom(RuntimeError):
-    """The held weights leave a decode step too little of the card (`_Engine._short`)."""
-
-
 def _decoding(model: torch.nn.Module, drafting: bool) -> tuple[str, ...]:
     """The module paths a decode step reads: the language model's decoder, its head and, while
     it drafts, its draft head. A vision tower only a prefill reads stays out, evictable once the
@@ -286,9 +372,12 @@ def generate(
     stop: Sequence[int],
     pad: int | None = None,
     presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    repetition_penalty: float = 1.0,
     temperature: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 0,
+    min_p: float = 0.0,
     seed: int = 0,
     draft: torch.nn.Module | None = None,
     allowed: Constraint | None = None,
@@ -298,18 +387,23 @@ def generate(
 ) -> torch.Tensor:
     """Tokens after the prompt, `[batch, n]` (`model.generate(...)`'s tail): `inputs` as the
     processor returned them, generation ends at a `stop` token or after `max_new_tokens`, and a
-    row that stopped early continues as `pad` (default: the first stop). `presence_penalty`
-    subtracts that much from every token already generated (vLLM's). `temperature` 0 is greedy;
-    above it, each token is drawn from the `top_p` nucleus at that temperature, from `seed`: the
-    same prompt and seed give the same tokens. `top_k` above 0 first keeps a sampling row's `top_k`
-    largest logits, before the presence penalty; greedy decoding ignores it.
+    row that stopped early continues as `pad` (default: the first stop).
+    Each token is picked as vLLM 0.19.1 picks it, each setting as its `SamplingParams` defines
+    it: bans first (`allowed`, `no_repeat_ngram`); then the penalties, greedy or sampled:
+    `repetition_penalty` divides a positive logit and multiplies a negative one of every token in
+    the prompt or generated so far (1 is none), `frequency_penalty` subtracts that much for each
+    time a token was generated, `presence_penalty` that much from every token generated (both in
+    [-2, 2]). `temperature` 0 is then the argmax; above it, the logits over `temperature`, less
+    every token below `min_p` times the likeliest's probability (0 is none), outside the `top_k`
+    largest (0 is all) and outside the `top_p` nucleus of what is left, and a draw from what
+    remains from `seed`: the same logits and seed give the same token (on a GPU, sampled calls
+    are not reproducible bit for bit run to run; greedy ones have been). A drafted step draws as an
+    undrafted one.
     `allowed` (`Constraint`) constrains every row: each token outside
-    `allowed.allowed(its tokens so far)` is out before `top_k`, the presence penalty, temperature
-    and top-p, greedy or sampled, drafted or not. The host asks it between steps, so a
+    `allowed.allowed(its tokens so far)` is out. The host asks it between steps, so a
     constrained batch's steps do not queue ahead of it.
     `no_repeat_ngram` n bans, in each row, every token that would complete an n-gram the row
-    already holds, its prompt included (Transformers' `no_repeat_ngram_size`), as `allowed`'s
-    bans come: before `top_k`, the presence penalty and sampling, drafted or not.
+    already holds, its prompt included (Transformers' `no_repeat_ngram_size`).
     `draft(embeds, hidden, position_ids, past_key_values, attention_mask, rotary) -> hidden` is
     the model's multi-token-prediction head (`Draft`): from a token's embedding and the state the
     model's head read before it, the state the head reads for the token after; `rotary` is the
@@ -328,16 +422,23 @@ def generate(
         if named is not None:
             draft = named
             break
-    if not (temperature >= 0 and 0 < top_p <= 1 and 0 <= seed < 1 << 63 and top_k >= 0):
-        raise ValueError(
-            f"temperature {temperature}, top_p {top_p}, top_k {top_k}, seed {seed}: out of range"
-        )
+    sampling = _Sampling(
+        float(temperature),
+        float(top_p),
+        int(seed),
+        0 if top_k == -1 else int(top_k),  # vLLM's -1 is 0: all
+        float(min_p),
+        float(presence_penalty),
+        float(frequency_penalty),
+        float(repetition_penalty),
+    )
+    if why := sampling.out_of_range():
+        raise ValueError(why)
     ngram = int(no_repeat_ngram or 0)
     if ngram < 0:
         raise ValueError(f"no_repeat_ngram {no_repeat_ngram}: none, or at least 1")
     if progress is None and (stage := stage_tokens()) is not None:
         progress = partial(_share, stage, max_new_tokens)
-    sampling = _Sampling(float(temperature), float(top_p), int(seed), int(top_k))
     tell = _Tell(progress, streamed)
     stops = [int(token) for token in stop]
     filler = stops[0] if pad is None else int(pad)
@@ -350,15 +451,13 @@ def generate(
         if row not in WARNINGS:
             WARNINGS.append(row)
         with contract.owned():  # the Runtime's own use of Transformers' loop and caches
-            said = (model, inputs, max_new_tokens, stops, filler, presence_penalty, sampling, tell)
+            said = (model, inputs, max_new_tokens, stops, filler, sampling, tell)
             return _transformers(*said, allowed, ngram)
     with _ENGINES_LOCK:
         engine = _ENGINES.get(model)
         if engine is None:
             engine = _ENGINES[model] = _Engine(model)
-    request = _Request(
-        inputs, max_new_tokens, stops, filler, presence_penalty, sampling, tell, allowed, ngram
-    )
+    request = _Request(inputs, max_new_tokens, stops, filler, sampling, tell, allowed, ngram)
     token = BYPASS.set(True)  # the component's calls are this loop's, its graphs its own
     try:
         with torch.inference_mode(), contract.owned():
@@ -915,31 +1014,61 @@ type _Shape = (
 
 
 class _Sampling(NamedTuple):
-    """A call's sampling: greedy at temperature 0."""
+    """A call's sampling (`generate`), each setting as vLLM's `SamplingParams` defines it:
+    greedy at temperature 0, which then ignores `top_p`, `top_k` and `min_p` (vLLM's too)."""
 
     temperature: float
     top_p: float
     seed: int
     top_k: int = 0
+    min_p: float = 0.0
+    presence: float = 0.0
+    frequency: float = 0.0
+    repetition: float = 1.0
+
+    def out_of_range(self) -> str:
+        """Why vLLM's `SamplingParams._verify_args` would refuse it, "" if it would not."""
+        if (
+            self.temperature >= 0
+            and 0 < self.top_p <= 1
+            and 0 <= self.seed < 1 << 63
+            and self.top_k >= 0
+            and 0 <= self.min_p <= 1
+            and -2 <= self.presence <= 2
+            and -2 <= self.frequency <= 2
+            and self.repetition > 0
+        ):
+            return ""
+        return (
+            f"temperature {self.temperature}, top_p {self.top_p}, top_k {self.top_k}, min_p "
+            f"{self.min_p}, presence_penalty {self.presence}, frequency_penalty {self.frequency}, "
+            f"repetition_penalty {self.repetition}, seed {self.seed}: out of range"
+        )
+
+    def kept(self) -> tuple[float, int, float]:
+        """`top_p`, `top_k` and `min_p` as a row samples them: none cut a greedy row."""
+        return (self.top_p, self.top_k, self.min_p) if self.temperature > 0 else (1.0, 0, 0.0)
 
 
-#: A step's graph: (rows, window, drafted, sampled, the most logits a sampling row keeps,
-#: constrained, and a constrained drafted step's part: each draft, then the verify; else -1).
-_Key = tuple[int, int, bool, bool, int, bool, int]
+#: A step's graph: (rows, window, drafted, sampled, constrained, and a constrained drafted step's
+#: part: each draft, then the verify; else -1).
+_Key = tuple[int, int, bool, bool, bool, int]
 
 
-def _top_k(scores: torch.Tensor, k: int) -> torch.Tensor:
-    """`scores` (`[..., vocab]`) with all but each row's `k` largest at -inf (ties kept)."""
-    kth = scores.topk(min(k, scores.shape[-1]), dim=-1).values[..., -1:]
-    return scores.masked_fill(scores < kth, float("-inf"))
+def _ids(constraint: Constraint, tokens: Sequence[int], vocab: int) -> torch.Tensor | None:
+    """`constraint.allowed(tokens)` as a host index tensor: some, each in the vocabulary; None
+    where it allows any token."""
+    said = constraint.allowed(tokens)
+    return None if said is None else _checked(said, len(tokens), vocab)
 
 
-def _ids(constraint: Constraint, tokens: Sequence[int], vocab: int) -> torch.Tensor:
-    """`constraint.allowed(tokens)` as a host index tensor: some, each in the vocabulary."""
-    ids = torch.as_tensor(constraint.allowed(tokens)).to("cpu", torch.long).reshape(-1)
+def _checked(said: Sequence[int] | torch.Tensor, after: int, vocab: int) -> torch.Tensor:
+    """A constraint's ids (`allowed` after `after` tokens) as a host index tensor, each checked to
+    be in the vocabulary."""
+    ids = torch.as_tensor(said).to("cpu", torch.long).reshape(-1)
     if not ids.numel() or int(ids.min()) < 0 or int(ids.max()) >= vocab:
         raise ValueError(
-            f"allowed() after {len(tokens)} tokens gave {ids.numel()} ids: it gives at least one, "
+            f"allowed() after {after} tokens gave {ids.numel()} ids: it gives at least one, "
             f"each below the vocabulary's {vocab} (a complete grammar, its stop token)"
         )
     return ids
@@ -977,75 +1106,58 @@ def _pack(ids: torch.Tensor, out: torch.Tensor) -> None:
     out.copy_((bits.view(-1, 8) << torch.arange(8, dtype=torch.uint8)).sum(-1, dtype=torch.uint8))
 
 
-_LOW32 = 0xFFFFFFFF
-
-
-def _times(x: torch.Tensor, constant: int) -> torch.Tensor:
-    """`x * constant` mod 2**32 for 32-bit values held in int64, with no int64 overflow."""
-    return (x * (constant & 0xFFFF) + (((x * (constant >> 16)) & 0xFFFF) << 16)) & _LOW32
-
-
-def _mix(x: torch.Tensor) -> torch.Tensor:
-    """A 32-bit integer hash (Wellons' lowbias32): the same bits on every device."""
-    x = x ^ (x >> 16)
-    x = _times(x, 0x7FEB352D)
-    x = x ^ (x >> 15)
-    x = _times(x, 0x846CA68B)
-    return x ^ (x >> 16)
-
-
-def _draw(
-    scores: torch.Tensor,
-    temperature: torch.Tensor,
-    top_p: torch.Tensor,
-    seed: torch.Tensor,
-    index: torch.Tensor,
-) -> torch.Tensor:
-    """Each row's sampled token from `scores` (`[rows, ..., vocab]`, float32): the argmax over the
-    `top_p` nucleus of scores / `temperature` plus Gumbel noise hashed from (`seed`, `index`, the
-    vocabulary entry). `temperature`, `top_p` and `seed` are per row; `index` is the token's
-    position in the row's output, shaped as `scores` without its vocabulary."""
-    lead = (-1, *[1] * (scores.dim() - 1))
-    z = scores / temperature.clamp(min=1e-6).view(lead)
-    ordered, order = z.sort(-1, descending=True)
-    probabilities = ordered.softmax(-1)
-    cut = (probabilities.cumsum(-1) - probabilities >= top_p.view(lead)) & (top_p.view(lead) < 1)
-    outside = torch.zeros_like(cut).scatter_(-1, order, cut)
-    base = _mix(_mix(seed & _LOW32) ^ ((seed >> 32) & _LOW32)).view(lead)
-    key = _mix(base ^ _mix(index[..., None] & _LOW32))
-    entry = torch.arange(scores.shape[-1], device=scores.device, dtype=torch.long)
-    bits = _mix(key ^ _mix(entry))
-    # Below 1: float32 rounds the top hash value to 1, whose noise is +inf (that entry would win
-    # at any score, or give NaN, which argmax takes, on a score at -inf).
-    uniform = (((bits >> 8).float() + 0.5) * (1.0 / (1 << 24))).clamp_(max=1 - 2**-24)
-    noise = -torch.log(-torch.log(uniform))
-    return (z + noise).masked_fill_(outside, float("-inf")).argmax(-1)
-
-
-class _Draw:
-    """Sampling as a Transformers logits processor, for `_transformers`: every score but the
-    drawn token's is -inf, so its greedy loop takes the draw."""
-
-    def __init__(self, prompt: int, sampling: _Sampling) -> None:
-        self.prompt, self.sampling = prompt, sampling
-
-    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-        rows, device = int(scores.shape[0]), scores.device
-        at = int(input_ids.shape[1]) - self.prompt
-        index = torch.full((rows,), at, dtype=torch.long, device=device)
-        token = _draw(scores.float(), *_per_row(self.sampling, rows, device), index)
-        return torch.full_like(scores, float("-inf")).scatter_(1, token[:, None], 0.0)
+type _Picking = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _per_row(
     sampling: _Sampling, rows: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """`sampling` as `_draw`'s per-row temperature, top-p and seed."""
-    return (
-        torch.full((rows,), sampling.temperature, dtype=torch.float32, device=device),
-        torch.full((rows,), sampling.top_p, dtype=torch.float32, device=device),
-        torch.full((rows,), sampling.seed, dtype=torch.long, device=device),
+) -> tuple[_Picking, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """`sampling` as per-row tensors: `sampler.pick`'s temperature, top-p, top-k, min-p and seed,
+    and `sampler.penalized`'s presence, frequency and repetition penalties."""
+    f32, long = torch.float32, torch.long
+    top_p, top_k, min_p = sampling.kept()
+
+    def full(value: float, dtype: torch.dtype) -> torch.Tensor:
+        return torch.full((rows,), value, dtype=dtype, device=device)
+
+    picking: _Picking = (
+        full(sampling.temperature, f32),
+        full(top_p, f32),
+        full(top_k, long),
+        full(min_p, f32),
+        full(sampling.seed, long),
     )
+    penalties = (
+        full(sampling.presence, f32),
+        full(sampling.frequency, f32),
+        full(sampling.repetition, f32),
+    )
+    return picking, penalties
+
+
+class _Pick:
+    """Penalties and sampling as one Transformers logits processor, for `_transformers`, after
+    its bans: every score but the picked token's is -inf, so its greedy loop takes the pick."""
+
+    def __init__(self, inputs: Mapping[str, torch.Tensor], sampling: _Sampling) -> None:
+        ids = inputs["input_ids"]
+        mask = inputs.get("attention_mask")
+        self.prompt, self.sampling = int(ids.shape[1]), sampling
+        self.ids, self.mask = ids, torch.ones_like(ids) if mask is None else mask
+        self.prompted: torch.Tensor | None = None
+
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        rows, vocab, device = int(scores.shape[0]), int(scores.shape[-1]), scores.device
+        if self.prompted is None:
+            self.prompted = sampler.prompted(self.ids.to(device), self.mask.to(device), vocab)
+        generated = input_ids[:, self.prompt :].to(device)
+        counts = torch.zeros((rows, vocab + 1), dtype=torch.float32, device=device)
+        counts.scatter_add_(1, generated.clamp(max=vocab), torch.ones_like(generated).float())
+        picking, penalties = _per_row(self.sampling, rows, device)
+        scores = sampler.penalized(scores.float(), counts[:, :vocab], self.prompted, *penalties)
+        index = torch.full((rows,), int(generated.shape[1]), dtype=torch.long, device=device)
+        token = sampler.pick(scores, *picking, index, self.sampling.temperature > 0)
+        return torch.full_like(scores, float("-inf")).scatter_(1, token[:, None], 0.0)
 
 
 class _Allowed:
@@ -1058,34 +1170,12 @@ class _Allowed:
     def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         keep = torch.ones(scores.shape, dtype=torch.bool)
         for row, tokens in enumerate(input_ids[:, self.prompt :].tolist()):
-            if not self.stops.intersection(tokens):  # a finished row continues as padding
+            vocab = int(scores.shape[-1])
+            ids = None if self.stops.intersection(tokens) else _ids(self.constraint, tokens, vocab)
+            if ids is not None:  # a finished row continues as padding; None allows any
                 keep[row] = False
-                keep[row, _ids(self.constraint, tokens, int(scores.shape[-1]))] = True
+                keep[row, ids] = True
         return scores.masked_fill(~keep.to(scores.device), float("-inf"))
-
-
-class _TopK:
-    """`top_k` as a Transformers logits processor, for `_transformers`."""
-
-    def __init__(self, k: int) -> None:
-        self.k = k
-
-    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-        return _top_k(scores, self.k)
-
-
-class _Presence:
-    """`presence_penalty` as a Transformers logits processor, for `_transformers`."""
-
-    def __init__(self, prompt: int, penalty: float) -> None:
-        self.prompt, self.penalty = prompt, penalty
-
-    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-        generated = input_ids[:, self.prompt :]
-        if not generated.shape[1]:
-            return scores
-        seen = torch.zeros_like(scores).scatter_(1, generated, 1.0)
-        return scores - self.penalty * seen
 
 
 def _transformers(
@@ -1094,26 +1184,23 @@ def _transformers(
     max_new_tokens: int,
     stops: list[int],
     pad: int,
-    penalty: float,
-    sampling: _Sampling,
+    picking: _Sampling,
     tell: _Tell,
     allowed: Constraint | None = None,
     ngram: int = 0,
     why: str = "",
 ) -> torch.Tensor:
-    """`why`: what sent the call here, said with its tokens a second in the run record."""
+    """`why`: what sent the call here, said with its tokens a second in the run record. A
+    repetition penalty of the call's own replaces its generation config's, as a vLLM request's
+    replaces the checkpoint's default."""
     prompt = int(inputs["input_ids"].shape[1])
-    processors: list[_Allowed | _TopK | _Presence | _Draw | NoRepeatNGramLogitsProcessor] = (
+    processors: list[_Allowed | _Pick | NoRepeatNGramLogitsProcessor] = (
         [] if allowed is None else [_Allowed(prompt, allowed, stops)]
     )
     if ngram:
         processors.append(NoRepeatNGramLogitsProcessor(ngram))
-    if sampling.temperature > 0 and sampling.top_k:
-        processors.append(_TopK(sampling.top_k))
-    if penalty:
-        processors.append(_Presence(prompt, penalty))
-    if sampling.temperature > 0:
-        processors.append(_Draw(prompt, sampling))
+    processors.append(_Pick(inputs, picking))
+    own: dict[str, float] = {} if picking.repetition == 1 else {"repetition_penalty": 1.0}
     context = CURRENT.get()
     with _PLANE, torch.inference_mode(), ExitStack() as held:
         cancel = _Cancel(context, tell, _Keeper(model, held, why), prompt)
@@ -1125,6 +1212,7 @@ def _transformers(
             pad_token_id=pad,
             logits_processor=LogitsProcessorList(processors),
             stopping_criteria=StoppingCriteriaList([cancel]),
+            **own,
         )
         cancel.keeper.report(prompt, cancel.steps)
     return out[:, prompt:]
@@ -1148,7 +1236,7 @@ class _Keeper:
         self.decoded = 0.0
         self.kept = self.read = 0
         #: the held blocks' own lease, which a refusal beside them ends (`_shed`)
-        self.lease: ExitStack | None = None
+        self.lease: ExitStack[bool | None] | None = None
         #: bytes each keep leaves free past its reserve: the refused blocks' (`_shed`), measured
         self.less = 0
         self.sheds = 0
@@ -1687,7 +1775,8 @@ def _like[L: (_Keys, _State)](mine: L, theirs: _Keys | _State) -> L:
 
 class _Prefill:
     """A call's prompt through the model: its own cache, mask and positions, each row's first
-    token and, drafting, the head's keys for the prompt and its state after it."""
+    token, its prompt's tokens (`sampler.prompted`) and, drafting, the head's keys for the prompt
+    and its state after it."""
 
     def __init__(
         self,
@@ -1695,13 +1784,15 @@ class _Prefill:
         mask: torch.Tensor,
         position: torch.Tensor | None,
         token: torch.Tensor,
+        prompted: torch.Tensor,
         drafted: tuple[_Keys, torch.Tensor] | None,
     ) -> None:
-        self.cache, self.mask, self.position, self.token, self.drafted = (
+        self.cache, self.mask, self.position, self.token, self.prompted, self.drafted = (
             cache,
             mask,
             position,
             token,
+            prompted,
             drafted,
         )
 
@@ -1731,7 +1822,6 @@ class _Request:
         max_new: int,
         stops: list[int],
         pad: int,
-        penalty: float,
         sampling: _Sampling,
         tell: _Tell,
         allowed: Constraint | None = None,
@@ -1744,12 +1834,11 @@ class _Request:
         self.prompts: list[list[int]] = inputs["input_ids"].tolist() if ngram else []
         #: each row's first token's bans, from its prompt alone
         self.banned: list[list[int]] = []
-        self.inputs, self.max_new, self.stops, self.pad, self.penalty, self.sampling = (
+        self.inputs, self.max_new, self.stops, self.pad, self.sampling = (
             inputs,
             max_new,
             stops,
             pad,
-            penalty,
             sampling,
         )
         self.tell = tell
@@ -1767,6 +1856,8 @@ class _Request:
         self.at: tuple[float, ...] = (0, 0.0, 0)
         #: its steps, the drafted ones among them, and its rows summed over them
         self.steps = self.drafted = self.live = 0
+        #: its steps by the rung each ran on: "graph", or why it ran eagerly
+        self.rungs: dict[str, int] = {}
         self.warnings: list[WarningRow] = []
         #: the attempt it serves (cancellation), and whether its rows left for it
         self.context: Context | None = CURRENT.get()
@@ -1833,12 +1924,16 @@ class _Engine:
     limit: torch.Tensor
     stops: torch.Tensor
     pad: torch.Tensor
-    penalty: torch.Tensor
+    presence: torch.Tensor
+    frequency: torch.Tensor
+    repetition: torch.Tensor
     temperature: torch.Tensor
     top_p: torch.Tensor
     top_k: torch.Tensor
+    min_p: torch.Tensor
     seed: torch.Tensor
-    seen: torch.Tensor
+    counts: torch.Tensor
+    prompted: torch.Tensor
     position: torch.Tensor
     dmask: torch.Tensor
     hidden: torch.Tensor
@@ -1860,7 +1955,17 @@ class _Engine:
         self.pending: deque[_Request] = deque()
         #: calls taken from `pending` that the driver is prefilling or splicing
         self.incoming: list[_Request] = []
-        self.rehold = False
+        #: another head: the bindings are made again with it (`_bind`)
+        self.rebind = False
+        #: the leases of the weights an admitted graph reads and the graphs' pool (`_lease`), and
+        #: the modules they cover
+        self.lease: ExitStack[bool | None] | None = None
+        self.leased: frozenset[int] = frozenset()
+        #: the rung the last step ran on (`_Request.rungs`)
+        self.rung = ""
+        #: a key judged eager -> the room it was judged in and what it lacked: judged again once
+        #: the room covers that
+        self.judged: dict[_Key, tuple[int, int]] = {}
         #: heads whose blocks did not fit at home beside the model's
         self.unfit: set[int] = set()
         #: a drafted step could not be captured: drafting pays only replayed, so steps go plain
@@ -1915,6 +2020,8 @@ class _Engine:
         self.cache_device: torch.device | None = None
         # an int8 head: no .weight
         self.vocab = int(_lm(model).get_output_embeddings().out_features)
+        #: the bits of each host tensor of ids a constraint returned lately (a grammar's state), by its identity
+        self.packed: OrderedDict[int, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         #: the device bytes of the slot buffers (`_need`), and whether the graphs' pool is held
         #: mapped for the rows decoding (`_pool`)
         self.held = 0
@@ -1972,7 +2079,6 @@ class _Engine:
                 request.max_new,
                 request.stops,
                 request.pad,
-                request.penalty,
                 request.sampling,
                 request.tell,
                 request.allowed,
@@ -1999,11 +2105,13 @@ class _Engine:
             some = "" if request.drafted == request.steps else f" in {request.drafted} of its steps"
             mode += f", drafting {DEPTH}{some}: {looped / max(request.steps, 1):.2f} tokens a step"
         mode += f", {request.live / max(request.steps, 1):.1f} rows a step"
+        rungs = "; ".join(f"{rung}: {n}" for rung, n in request.rungs.items())
         facts = (
             f"prefill {request.prefill_s:.3f} s",
             f"then {per:.2f} ms/token over {looped:.0f} ({mode})",
             f"{captures} captures {capture_s:.3f} s",
             f"gated-delta kernels {'on' if _LAUNCHED[0] else 'off'}",
+            f"steps by rung: {rungs or 'none'}",
         )
         text = f"{tokens} tokens after {request.prompt}: " + ", ".join(facts)
         print(f"[lm] {text}", file=sys.stderr)
@@ -2018,7 +2126,7 @@ class _Engine:
             held_region = self.region_use is not None
             self.region_use = None
             try:
-                # The KV pin lasts through reholds and failure unwinding. Only weight
+                # The KV pin lasts through rebinds and failure unwinding. Only weight
                 # bindings below may be replaced while this driver owns live rows.
                 if self.region is None and (placed := PLACED.get(self.model)) is not None:
                     self.region = placed[0].region(
@@ -2034,55 +2142,49 @@ class _Engine:
                     and lifetime.enter_context(self.region.pin())
                 ):
                     self._drop()
-                with ExitStack() as stack:
-                    held = self._hold(stack)
-                    while True:
-                        if self.rehold:  # another head: its blocks are held instead
-                            stack.close()
-                            held, self.rehold = self._hold(stack), False
-                        if held is False and self.draft is not None and not self._occupied():
-                            # The head's weights and keys cost room the model's own decode set may
-                            # need: the graphed decode without drafts beats Transformers' loop.
-                            say(
-                                f"lm:{type(self.model).__name__}:undrafted",
-                                "[lm] drafting does not fit at home",
-                            )
-                            self.unfit.add(id(self.draft))
-                            self._drop()
-                            self.draft = None
-                            stack.close()
-                            held = self._hold(stack)
-                        with self.cond:
-                            self.incoming = list(self.pending)
-                            self.pending.clear()
-                        if held is False:
-                            if self._occupied():
-                                raise self.unprepared or RuntimeError("decode residency was lost")
-                            why = "its decode set does not fit at home" + (
-                                f" ({str(self.unprepared)[:200]})" if self.unprepared else ""
-                            )
-                            if isinstance(self.unprepared, NoStepRoom):
-                                why = str(self.unprepared)
-                            for request in self.incoming:
-                                request.fallback = why
-                            self.incoming = []
-                        if self.incoming or self.retire:
-                            self._settle(self.incoming)
-                            self.incoming = []
-                        occupied = sum(row is not None for row in self.slots)
-                        with self.cond:
-                            if not occupied and not self.pending:
-                                break
-                            if mine.finished and (occupied or self.pending):
-                                break  # a waiting caller drives on
-                        if occupied:
-                            self._steps()
+                home = self._bind()
+                while True:
+                    if self.rebind:  # another head: its blocks are bound instead
+                        home, self.rebind = self._bind(), False
+                    if not home and self.draft is not None and not self._occupied():
+                        # The head's weights and keys cost room the model's own decode set may
+                        # need: the decode without drafts beats Transformers' loop.
+                        say(
+                            f"lm:{type(self.model).__name__}:undrafted",
+                            "[lm] drafting does not fit at home",
+                        )
+                        self.unfit.add(id(self.draft))
+                        self._drop()
+                        self.draft = None
+                        home = self._bind()
+                    with self.cond:
+                        self.incoming = list(self.pending)
+                        self.pending.clear()
+                    if not home:
+                        if self._occupied():
+                            raise self.unprepared or RuntimeError("decode residency was lost")
+                        why = "its decode set does not fit at home" + (
+                            f" ({str(self.unprepared)[:200]})" if self.unprepared else ""
+                        )
+                        for request in self.incoming:
+                            request.fallback = why
+                        self.incoming = []
+                    if self.incoming or self.retire:
+                        self._settle(self.incoming)
+                        self.incoming = []
+                    occupied = sum(row is not None for row in self.slots)
+                    with self.cond:
+                        if not occupied and not self.pending:
+                            break
+                        if mine.finished and (occupied or self.pending):
+                            break  # a waiting caller drives on
+                    if occupied:
+                        self._steps()
             except BaseException as exc:  # post-start failures never restart package generation
                 self._fail(exc)
                 raise
             finally:
-                if not self._occupied():
-                    self._pool(False)  # no row decodes: its graphs' pool may go idle
+                self._unlease()  # no step runs: its graphs' weights and pool may go idle
                 with self.cond:
                     if self.region is not None and (self._occupied() or self.pending):
                         # A waiting caller takes the driver next. These rows are still live;
@@ -2107,18 +2209,19 @@ class _Engine:
     def _targets(self) -> list[tuple[torch.nn.Module, tuple[Residency, str]]]:
         return [(m, PLACED[m]) for m in (self.model, self.draft) if m is not None and m in PLACED]
 
-    def _hold(self, stack: ExitStack) -> bool:
-        """Prepare the retained weight tensors while this driver runs.
-
-        A full decode that cannot prepare its dependencies refuses before model execution;
-        Transformers can then stream the blocks eagerly. The KV pin has a separate lifetime
-        so changing these bindings cannot make live decode rows reclaimable.
-        """
+    def _bind(self) -> bool:
+        """The bindings a step's graph reads, its addresses retained and nothing leased: the
+        model's decode set and, while it drafts, its head's. One whose storage changed goes, with
+        the graphs that read it. Whether the decode set can be held at all, prepared once and let
+        go: one that can't decodes through Transformers' loop, which streams it, before any of it
+        ran. A key judged eager in less room than the card has now is judged again. The KV pin has
+        a separate lifetime so changing these bindings cannot make live decode rows reclaimable."""
+        self._unlease()
         self.unprepared = None
         derived = _derived(m for m in (self.model, self.draft) if m is not None)
         built = tuple(t.data_ptr() for t in derived)
         identities: list[object] = []
-        with ExitStack() as leases:
+        with ExitStack() as once:
             for module, (residency, name) in self._targets():
                 drafting = self.draft is not None
                 reads = _decoding(module, drafting) if module is self.model else ("",)
@@ -2132,37 +2235,62 @@ class _Engine:
                     binding = self.addresses[id(module)] = residency.retain(name, reads)
                     self.reads[id(module)] = reads
                 try:
-                    leases.enter_context(binding.prepare())
+                    once.enter_context(binding.prepare())
                 except Exception as exc:
                     if not _short_of_room(exc) and getattr(exc, "code", None) != "STALE_BINDING":
                         raise
                     self.unprepared = exc
                     return False
                 identities.append(binding.identity)
-            if (short := self._short()) is not None:
-                self.unprepared = short  # its leases go as this returns
-                return False
-            self.where = (*identities, built)
-            stack.enter_context(leases.pop_all())
+        self.where = (*identities, built)
+        if self.judged and self.domain is not None:
+            room = self._room()
+            grown = [key for key, (then, short) in self.judged.items() if room >= then + short]
+            for key in grown:
+                del self.judged[key]
+                self.unrecorded.pop(key, None)
+                self.undrafted = self.undrafted and not key[2]
         return True
 
-    def _short(self) -> NoStepRoom | None:
-        """Whether the weights just leased leave a step too little of the card: then the driver
-        drops the draft head, and short still, decodes through Transformers' streamed loop before
-        any step runs, never out of memory after it (cr-319). Rows decoding now decode on."""
-        if self._occupied() or PLACED.get(self.model) is None or not torch.cuda.is_initialized():
-            return None
-        device = torch.cuda.current_device()
-        room = vt.room(device)
-        left = room["capacity"] - room["pinned"] - room["working_live"]
-        if left >= STEP_ROOM:
-            return None
-        name = getattr(self.model.config, "_name_or_path", "") or type(self.model).__name__
-        return NoStepRoom(
-            f"{name} doesn't fit {_gib(room['capacity'])} with room to decode "
-            f"({_gib(room['pinned'])} of weights held, {_gib(left)} left; a step takes about "
-            f"{_gib(STEP_ROOM)}): running the slower streamed path"
-        )
+    def _room(self) -> int:
+        """What the card leaves a graph beside what is pinned and live now (`vt.room`)."""
+        room = vt.room(_set(self.domain).device)
+        return room["capacity"] - room["pinned"] - room["working_live"]
+
+    def _lease(self, drafted: bool) -> str:
+        """The weights a graph of the step reads (`_read`) and the graphs' pool, held for its
+        capture and replays until an eager step or a prefill (`_unlease`): "" once held, else why
+        not: a refusal of them (room, or a binding whose storage changed), before anything of
+        the step ran. Anything else ends the lease and is raised."""
+        reads = frozenset(id(m) for m in self._read(drafted))
+        if self.lease is not None and reads <= self.leased:
+            return ""
+        self._unlease()
+        lease: ExitStack[bool | None] = ExitStack()
+        try:
+            for module in self._read(drafted):
+                if (binding := self.addresses.get(id(module))) is not None:
+                    lease.enter_context(binding.prepare())
+            self.lease, self.leased = lease, reads
+            self._pool(True)
+        except BaseException as exc:
+            if self.lease is None:
+                lease.close()
+            self._unlease()
+            if not (_short_of_room(exc) or getattr(exc, "code", None) == "STALE_BINDING"):
+                raise
+            _unwind(exc)
+            return no_room(_set(self.domain).device, "its graph's weights and pool", 0, exc)
+        return ""
+
+    def _unlease(self) -> None:
+        """An admitted graph's lease ends (`_lease`): its weights and pool may go idle, their
+        pages leaving at varena's choice and their addresses kept."""
+        if self.lease is None:
+            return
+        self._pool(False)
+        lease, self.lease, self.leased = self.lease, None, frozenset()
+        lease.close()
 
     #: The retained bindings' fill generations and derived tensor addresses.
     where: tuple[object, ...] = ()
@@ -2207,13 +2335,16 @@ class _Engine:
                 self.completions[stream] = event
                 event.record(stream)  # instantiate before any accepted step can run
             self.unfenced.add(stream)
+        seen: list[str] = []
         try:
             for part in range(DEPTH + 1) if drafting and constrained else (-1,):
                 self.part = part
                 if constrained:
                     self._fill(size, max(part, 0))
+                self.rung = "eager" if stream is None else ""
                 with _set(self.domain).using() if stream is not None else nullcontext():
                     self._replay(size, cuda)
+                seen.append(self.rung)
                 if part < 0 or part == DEPTH or not self._drafting(size):
                     break  # the whole step, its verify, or a plain step for a part not recorded
                 if stream is not None:
@@ -2226,7 +2357,9 @@ class _Engine:
                 self.unfenced.discard(stream)
         for row in rows:
             row.reach = min(row.reach + per, self.capacity)
+        rung = next((rung for rung in seen if rung != "graph"), "graph")
         for request in {id(row.request): row.request for row in rows}.values():
+            request.rungs[rung] = request.rungs.get(rung, 0) + 1
             request.steps += 1
             request.drafted += drafting
             request.live += len(rows)
@@ -2264,7 +2397,7 @@ class _Engine:
         self.debt = time.perf_counter() - started if admitted else 0.0
         with self.cond:
             self.pending.extendleft(reversed(waiting))
-            if waiting and not self._occupied() and not admitted and not self.rehold:
+            if waiting and not self._occupied() and not admitted and not self.rebind:
                 for request in waiting:  # nothing decodes that could leave: never spin on it
                     request.error = RuntimeError("[lm] decode admission made no progress")
                 self.pending.clear()
@@ -2315,8 +2448,9 @@ class _Engine:
                 yield from (s for s in layer.conv_states.values() if s is not None)
                 yield from (s for s in layer.recurrent_states.values() if s is not None)
         yield from (self.ids, self.length, self.mask, self.out, self.n, self.done, self.limit)
-        yield from (self.stops, self.pad, self.penalty, self.seen, self.position)
-        yield from (self.temperature, self.top_p, self.seed, self.top_k)
+        yield from (self.stops, self.pad, self.counts, self.prompted, self.position)
+        yield from (self.presence, self.frequency, self.repetition)
+        yield from (self.temperature, self.top_p, self.seed, self.top_k, self.min_p)
         if self.draft is not None:
             yield from (self.dkeys.keys, self.dkeys.values, self.dmask, self.hidden)
 
@@ -2348,8 +2482,8 @@ class _Engine:
             if len(free) < len(self.slots):
                 return False  # another head's rows decode: it waits for them
             self._drop()  # the engine takes this head (its keys' shapes) when idle
-            self.draft, self.rehold = request.draft, True
-            return False  # admitted once its blocks are held
+            self.draft, self.rebind = request.draft, True
+            return False  # admitted once its blocks are bound
         try:
             first = None if request.allowed is None else _ids(request.allowed, [], self.vocab)
             if request.ngram and not request.banned:  # admission may ask again
@@ -2365,13 +2499,14 @@ class _Engine:
             return False
         if request.fallback:
             return True
+        self._unlease()  # a prefill runs as every forward does, nothing of the decode leased
         try:
             fresh = self._prefill(request, kwargs, mask, position, first)
         except Exception as exc:
             if not _short_of_room(exc) or request.inputs["input_ids"].device.type != "cuda":
                 raise
             # Nothing of the engine's changed: the prompt went into a cache of its own. Its slots
-            # and leased weights go, and Transformers' loop streams the weights beside its prompt.
+            # go, and Transformers' loop streams the weights beside its prompt.
             _unwind(exc)
             self._shed(request, f"its prefill of {request.prompt} tokens", exc)
             return True
@@ -2384,12 +2519,13 @@ class _Engine:
 
     def _enter(self, request: _Request, position: torch.Tensor | None) -> bool:
         """Whether `request`'s rows have their decode memory, decided before its prefill, the one
-        place it is: the slots held now where they can take it (the decode graphs' pool mapped
-        back for them), else slots for every row's prompt and `max_new_tokens` allocated now
-        (`_buffers`; `_need` is what they take). False: it waits for the rows decoding now to
-        leave. `DoesNotFit` before anything of it ran: up front only where the slots exceed the
-        whole card (`_never`), else where their allocation, which asks idle executors for their
-        memory, evicts and waits as every allocation does, was refused after all of that."""
+        place it is: the slots held now where they can take it, else slots for every row's prompt
+        and `max_new_tokens` allocated now (`_buffers`; `_need` is what they take). False: it
+        waits for the rows decoding now to leave. `DoesNotFit` before anything of it ran: up front
+        only where the slots exceed the whole card (`_never`), else where their allocation, which
+        asks idle executors for their memory, evicts and waits as every allocation does, was
+        refused after all of that. The graphs' pool is no part of it: it is held with an admitted
+        graph's lease (`_lease`)."""
         rows = len(request.tokens)
         reach = request.prompt + request.max_new + DEPTH * (LAG + 2)
         free = sum(row is None for row in self.slots)
@@ -2401,17 +2537,6 @@ class _Engine:
             and reach <= self.capacity
             and len(request.stops) <= self.width
         ):
-            try:
-                self._pool(True)
-            except Exhausted as exc:  # nothing of it ran
-                if occupied:  # the pool is held while rows decode: a refusal here waits for them
-                    request.waits = True
-                    return False
-                # The graphs are only speed: they go, the call decodes eagerly, and a later step
-                # captures again where its pool finds room.
-                why = no_room(_set(self.domain).device, "its graphs' pool", 0, exc)
-                safeguard("no_room", f"{type(self.model).__name__}: {why}")
-                self._forget()
             return True
         if occupied + rows > BUCKETS[-1]:
             request.waits = True  # slots free up as rows leave
@@ -2435,7 +2560,8 @@ class _Engine:
         if not occupied:
             self._drop()  # the idle slots go before the new ones come
         try:
-            self._grow(size, capacity, stops, position, device)
+            with _fallback():  # refused, it undrafts or decodes through Transformers' loop
+                self._grow(size, capacity, stops, position, device)
         except Exception as exc:
             if not (placed and _short_of_room(exc)):
                 raise
@@ -2457,16 +2583,15 @@ class _Engine:
         say(f"lm:{type(self.model).__name__}:undrafted", f"[lm] drafting stops: {why}")
         self.unfit.add(id(self.draft))
         self._drop()
-        self.draft, self.rehold = None, True
+        self.draft, self.rebind = None, True
         request.draft = None
         request.warnings.append(recovered("decoded without drafting", why=why))
         return True
 
     def _shed(self, request: _Request, what: str, exc: BaseException) -> None:
-        """`request` decodes through Transformers' loop: `what` was refused beside the weights
-        this engine holds with everything else evictable gone. Its slots go now (no row decodes)
-        and the driver's leases when it hands over, so that loop streams the weights and keeps a
-        cache only as long as its tokens. A refusal there stands, with its numbers."""
+        """`request` decodes through Transformers' loop: `what` was refused with everything else
+        evictable gone. Its slots go now (no row decodes), so that loop streams the weights and
+        keeps a cache only as long as its tokens. A refusal there stands, with its numbers."""
         device = request.inputs["input_ids"].device.index or 0
         request.fallback = (
             f"{no_room(device, what, 0, exc)}: decoding through Transformers' loop, its weights "
@@ -2563,18 +2688,20 @@ class _Engine:
                 scores[row, torch.tensor(banned, dtype=torch.long, device=scores.device)] = float(
                     "-inf"
                 )
-            token = scores.argmax(-1)
-            if request.sampling.temperature > 0:
-                if request.sampling.top_k:
-                    scores = _top_k(scores, request.sampling.top_k)
-                rows = int(ids.shape[0])
-                first = torch.zeros((rows,), dtype=torch.long, device=ids.device)
-                token = _draw(scores, *_per_row(request.sampling, rows, ids.device), first)
+            # Nothing is generated yet: of the penalties only repetition's prompt part reads.
+            rows, vocab = int(ids.shape[0]), int(scores.shape[-1])
+            prompted = sampler.prompted(ids, mask.to(ids.device), vocab)
+            picking, penalties = _per_row(request.sampling, rows, scores.device)
+            nothing = torch.zeros((1, vocab), dtype=torch.float32, device=scores.device)
+            scores = sampler.penalized(scores, nothing, prompted.to(scores.device), *penalties)
+            first = torch.zeros((rows,), dtype=torch.long, device=scores.device)
+            token = sampler.pick(scores, *picking, first, request.sampling.temperature > 0)
+            token = token.to(ids.device)
             drafted: tuple[_Keys, torch.Tensor] | None = None
             if self.draft is not None:
                 drafted = self._drafted_prompt(ids, token, hidden, position)
         request.prefill_s += time.perf_counter() - started
-        return _Prefill(fresh, mask, position, token, drafted)
+        return _Prefill(fresh, mask, position, token, prompted, drafted)
 
     def _drafted_prompt(
         self,
@@ -2654,13 +2781,16 @@ class _Engine:
                 self.limit[slot] = request.max_new
                 self.stops[slot].copy_(stops)
                 self.pad[slot] = request.pad
-                self.penalty[slot] = request.penalty
-                self.temperature[slot] = request.sampling.temperature
-                self.top_p[slot] = request.sampling.top_p
-                self.top_k[slot] = request.sampling.top_k if request.sampling.temperature > 0 else 0
-                self.seed[slot] = request.sampling.seed
-                self.seen[slot].zero_()
-                self.seen[slot, token] = 1.0
+                sampling = request.sampling
+                self.presence[slot] = sampling.presence
+                self.frequency[slot] = sampling.frequency
+                self.repetition[slot] = sampling.repetition
+                self.temperature[slot] = sampling.temperature
+                self.top_p[slot], self.top_k[slot], self.min_p[slot] = sampling.kept()
+                self.seed[slot] = sampling.seed
+                self.counts[slot].zero_()
+                self.counts[slot, token] = 1.0
+                self.prompted[slot].copy_(fresh.prompted[row])
                 self.done[slot] = bool((self.stops[slot] == token).any()) or request.max_new <= 1
                 if self.draft is not None:
                     keys, last = _set(fresh.drafted)
@@ -2723,12 +2853,17 @@ class _Engine:
             "limit": ((size,), long, 0),
             "stops": ((size, stops), long, -1),
             "pad": ((size,), long, 0),
-            "penalty": ((size,), f32, 0),
+            "presence": ((size,), f32, 0),
+            "frequency": ((size,), f32, 0),
+            "repetition": ((size,), f32, 1),
             "temperature": ((size,), f32, 0),
             "top_p": ((size,), f32, 1),
             "top_k": ((size,), long, 0),
+            "min_p": ((size,), f32, 0),
             "seed": ((size,), long, 0),
-            "seen": ((size, self.vocab), f32, 0),
+            # each token's count in the row's output, and its prompt's tokens (the penalties')
+            "counts": ((size, self.vocab), f32, 0),
+            "prompted": ((size, self.vocab), torch.bool, False),
             "position": ((size, *lead, 1), long, 0),
             # each step position's allowed tokens, as bits the host writes (`_fill`)
             "allow": ((DEPTH + 1, size, -(-self.vocab // 8)), torch.uint8, 255),
@@ -2968,12 +3103,19 @@ class _Engine:
 
     def _permit(self, row: _Row, tokens: list[int], out: torch.Tensor) -> None:
         """`out` (`_pack`'s bits): what `row` may take after `tokens`, by its call's constraint
-        (any without one) less the tokens that would repeat one of its n-grams."""
+        (any without one) less the tokens that would repeat one of its n-grams. Ids a constraint
+        returns again (a grammar's state met again) are packed once (`packed`)."""
         request = row.request
-        if request.allowed is not None:
-            _pack(_ids(request.allowed, tokens, self.vocab), out)
-        else:
+        said = None if request.allowed is None else request.allowed.allowed(tokens)
+        if said is None:
             out.fill_(255)
+        elif (kept := self.packed.get(id(said))) is not None and kept[0] is said:
+            _keep(self.packed, id(said), kept, Grammar.STATES)
+            out.copy_(kept[1])
+        else:
+            _pack(_checked(said, len(tokens), self.vocab), out)
+            if isinstance(said, torch.Tensor):  # one kept and returned again; a sequence is new each time
+                _keep(self.packed, id(said), (said, out.clone()), Grammar.STATES)
         if request.ngram:
             n, held = request.ngram, [*request.prompts[row.row], *_set(row.generated)]
             row.counted = _grams(held, n, row.grams, row.counted)
@@ -3036,17 +3178,14 @@ class _Engine:
         return (self.model, _set(self.draft)) if drafted else (self.model,)
 
     @contextmanager
-    def _graph_memory(self, drafted: bool) -> Iterator[None]:
-        """The leases of the weights the step reads and the domain's side stream, joined back
-        before a lease can end."""
+    def _on_domain(self) -> Iterator[None]:
+        """The domain's side stream, where a step is captured and its first step measured, joined
+        back before the step's weights can go idle."""
         current = torch.cuda.current_stream()
         side = None
         domain = _set(self.domain)
         try:
             with ExitStack() as stack:
-                for module in self._read(drafted):
-                    if (binding := self.addresses.get(id(module))) is not None:
-                        stack.enter_context(binding.prepare(current))
                 domain.initialize()
                 side = cast("torch.cuda.Stream", domain.stream)  # initialize() sets it
                 side.wait_stream(current)
@@ -3078,7 +3217,7 @@ class _Engine:
         constrained = self._constrained()
         part = self.part if drafted else -1
         window_ = _set(self.cache).window
-        key = (size, window_, drafted, self._sampled(), self._kept(), constrained, part)
+        key = (size, window_, drafted, self._sampled(), constrained, part)
         placed = PLACED.get(self.model)
         unaccounted = (
             cuda
@@ -3105,107 +3244,214 @@ class _Engine:
         if cuda and reason:
             if key not in self.unrecorded:
                 self._unrecorded(key, reason, None if reason == fixed else "capture_refused")
-            self._advance(size)
-            self.eager += 1
-            return
+            return self._eager(size, reason)
         graph = self.graphs.get(key)
-        if graph is None and cuda and key not in self.unrecorded and self._opens():
-            domain = _set(self.domain)  # a CUDA step's (`_one`)
-            if key not in self.warmed:
-                # This is the caller's actual next token, never an extra speculative warmup; its
-                # working peak, as varena measured it, is its capture pool's first guess.
-                with self._graph_memory(drafted), _measured(domain.device) as peak:
-                    self._advance(size)
-                self.warmed.add(key)
-                if peak:
-                    self.peaks[key] = peak[0]
-                self.eager += 1
-                return
-            if key not in self.peaks:  # a step never measured is never recorded
-                self._unrecorded(key, "its warm-up's working memory was not measured")
+        if graph is not None:
+            why = self._lease(drafted)
+            if not why:  # its weights and pool are held: the replay maps nothing
+                vt.replay(graph, stream=torch.cuda.current_stream(_set(self.domain).device))
+                self.replayed += 1
+                self.rung = "graph"
+                return None
+            # varena refused them before anything ran: the key is eager, judged again later
+            self._discard(key, graph, torch.cuda.current_stream(_set(self.domain).device))
+            self._eager_key(key, why)
+            return self._eager(size, why)
+        if not cuda:
+            return self._eager(size)
+        if key in self.unrecorded:
+            return self._eager(size, self.unrecorded[key])
+        if not self._opens():
+            return self._eager(size, "a kernel is building")
+        domain = _set(self.domain)  # a CUDA step's (`_one`)
+        if key not in self.warmed:
+            # The caller's actual next token, run as written with nothing leased (its weights
+            # enter as any forward's do): its working peak, as varena measured it, is what the
+            # key's graph is judged by and its capture pool's first guess.
+            self._unlease()
+            with self._on_domain(), _measured(domain.device) as peak:
                 self._advance(size)
-                self.eager += 1
-                return
-            capturing = time.perf_counter()
-            reserve, why = vt.pool_bytes(self.peaks[key]), ""
-            # Its ops and kernels, set beside the step as written's when its check differs, and
-            # what it writes in place, which its check puts back (cr-283).
-            writes: list[torch.Tensor] = []
-            traced, ops = observe.trace(torch, writes)
-            launch = _STEPS[0]
+            self.warmed.add(key)
+            if peak:
+                self.peaks[key] = peak[0]
+            self.eager += 1
+            self.rung = "first step, measured"
+            return None
+        if key not in self.peaks:  # a step never measured is never recorded
+            why = "its first step's working memory was not measured"
+            self._unrecorded(key, why)
+            return self._eager(size, why)
+        return self._record(key, size, drafted, placed)
 
-            def step() -> None:
-                with cast("AbstractContextManager[object]", traced):
-                    self._advance(size)
+    def _eager(self, size: int, why: str = "") -> None:
+        """One step as written, nothing of it leased: its weights enter as any forward's do."""
+        self._unlease()
+        self._advance(size)
+        self.eager += 1
+        self.rung = f"eager ({why})" if why else "eager"
 
-            try:
-                with (
-                    self._graph_memory(drafted),
-                    request_path.known("cozy_runtime.lm._Engine._replay"),
-                ):
-                    if self.pool is None:
-                        self.pool = (
-                            placed[0].graph_pool(placed[1])
-                            if placed is not None
-                            else Pool(torch.cuda.graph_pool_handle())
-                        )
-                    pool = self.pool
-                    try:
+    def _eager_key(self, key: _Key, why: str, short: int = 1) -> None:
+        """`key`'s graph does not fit (`_Judge`: by `short` bytes), or varena refused its lease:
+        it decodes eagerly, said in the record with the numbers, and is judged again once the card
+        has that much more room, measured with nothing of the decode leased."""
+        self._unlease()
+        self.judged[key] = (self._room(), max(short, 1))
+        self._unrecorded(key, why, None)
+
+    def _record(
+        self, key: _Key, size: int, drafted: bool, placed: tuple[Residency, str] | None
+    ) -> None:
+        """`key`'s graph, judged before it is captured (`_Judge`): its weights leased, then judged
+        with what the lease pinned, and its step captured, then checked against this token's
+        eager step, which serves. A graph that does not fit leaves the key eager. A capture that
+        fails otherwise is the recording's, never the call's (as a component's graph): the key
+        decodes eagerly, and the record says why."""
+        from cozy_runtime.internal.execution import rungs  # with Torch
+
+        domain = _set(self.domain)
+        self._unlease()
+        before = vt.room(domain.device)
+        if why := self._lease(drafted):
+            self._eager_key(key, why)
+            return self._eager(size, why)
+        pool_key = self._pool_key(key)
+        reserve = max(vt.pool_bytes(self.peaks[key]), rungs.pool(pool_key) if pool_key else 0)
+        check = self._check_bytes(size, drafted, None)
+        judge = _Judge(self, before, self.peaks[key], check, pool_key)
+        if why := judge(reserve):
+            self._eager_key(key, why, judge.short)
+            return self._eager(size, why)
+        capturing = time.perf_counter()
+        # Its ops and kernels, set beside the step as written's when its check differs, and
+        # what it writes in place, which its check puts back (cr-283).
+        writes: list[torch.Tensor] = []
+        traced, ops = observe.trace(torch, writes)
+        launch = _STEPS[0]
+
+        def step() -> None:
+            with cast("AbstractContextManager[object]", traced):
+                self._advance(size)
+
+        graph: torch.cuda.CUDAGraph | None = None
+        why, judged = "", False
+        try:
+            with self._on_domain(), request_path.known("cozy_runtime.lm._Engine._replay"):
+                if self.pool is None:
+                    self.pool = (
+                        placed[0].graph_pool(placed[1])
+                        if placed is not None
+                        else Pool(torch.cuda.graph_pool_handle())
+                    )
+                pool = self.pool
+                try:
+                    # Refused, an allocation comes back here (`capture` regrows a short pool),
+                    # never from varena's last resort.
+                    with _fallback():
                         graph, why = capture(
-                            torch,
-                            step,
-                            pool,
-                            domain,
-                            reserve,
-                            alone=not self.graphs,
+                            torch, step, pool, domain, reserve, alone=not self.graphs, fits=judge
                         )
-                        if graph is not None and pool.prepared > reserve:
-                            self.regrown.append((reserve, pool.prepared))
-                    except Exception as exc:  # no room for its pool, or short outside it
-                        if not _short_of_room(exc):
-                            raise
-                        why = no_room(domain.device, "its pool", pool.prepared, exc)
-                        _answered(exc)  # this token decodes eagerly
-            except Building:  # eager until a kernel lands
-                graph, why, self.building = None, "", LANDED[0]
-            finally:
-                if graph is None:
-                    writes.clear()  # no graph to check: none of the step's state stays held
-                    if not self.graphs and self.pool is not None:
-                        close_pool(self.pool, domain.device)
-                        self.pool = None
-            if graph is not None:
-                self.graphs[key] = graph
-            # A capture's end, recorded or not, ends the pool's use: held again for the rows
-            # decoding while its pages are still mapped, so no replay maps.
+                except (_OverCard, Exhausted) as no:  # its pool, judged or prepared, has no room
+                    why, judged = str(no), True
+                except Exception as exc:  # the recording's, never the call's
+                    if isinstance(exc, (Cancelled, Yielded)) or fault(exc) in (
+                        Fault.STICKY,
+                        Fault.DEVICE,
+                    ):
+                        raise
+                    _unwind(exc)
+                    if is_capacity(exc) or isinstance(exc, DoesNotFit):
+                        _answered(exc)
+                    why = f"its capture failed: {type(exc).__name__}: {exc}".splitlines()[0][:300]
+                    self._unrecorded(key, why)  # a safeguard: said once, counted in the record
+                    why = ""
+                if graph is not None and pool.prepared > reserve:
+                    self.regrown.append((reserve, pool.prepared))
+        except Building:  # eager until a kernel lands
+            graph, why, self.building = None, "a kernel is building", LANDED[0]
+        finally:
+            if graph is None:
+                writes.clear()  # no graph to check: none of the step's state stays held
+                if not self.graphs and self.pool is not None:
+                    close_pool(self.pool, domain.device)
+                    self.pool = None
+        self.captured[0] += 1
+        self.captured[1] += time.perf_counter() - capturing
+        if graph is not None:
+            self.graphs[key] = graph
+            # A capture's end ends the pool's use: held again for its replays while its pages
+            # are still mapped, so no replay maps.
             self.pooled = False
             self._pool(True)
-            self.captured[0] += 1
-            self.captured[1] += time.perf_counter() - capturing
-            if graph is not None:
-                self.recorded += 1
-                try:
-                    vt.pool_scratch(_set(self.pool).handle, (), domain.device)
-                except (RuntimeError, ValueError) as exc:  # A live allocation: it stays mapped.
-                    safeguard("scratch_declined", str(exc))
-                try:
-                    self._verify(key, graph, size, ops, launch, writes)
-                finally:
-                    writes.clear()  # its check is over, however it ended
-                return
-            elif why:
-                self._unrecorded(key, why)
-        if graph is not None:  # its pool is held (`_pool`): the replay maps nothing
-            vt.replay(graph, stream=torch.cuda.current_stream(_set(self.domain).device))
-            self.replayed += 1
+            self.recorded += 1
+            if pool_key:  # the measured pool: the next process judges by it
+                rungs.put(pool_key, _set(self.pool).mapped)
+            try:
+                vt.pool_scratch(_set(self.pool).handle, (), domain.device)
+            except (RuntimeError, ValueError) as exc:  # A live allocation: it stays mapped.
+                safeguard("scratch_declined", str(exc))
+            # What its check holds beside the pool, now that its writes are known.
+            judge.check = self._check_bytes(size, drafted, writes)
+            if why := judge(_set(self.pool).mapped):
+                self._discard(key, graph, torch.cuda.current_stream(domain.device))
+                writes.clear()
+                self._eager_key(key, why, judge.short)
+                return self._eager(size, why)
+            try:
+                self._verify(key, graph, size, ops, launch, writes)
+            finally:
+                writes.clear()  # its check is over, however it ended
+            if key in self.graphs:
+                self.rung = "graph, captured and checked"
+            elif key in self.unrecorded:
+                self.rung = f"eager ({self.unrecorded[key]})"
+            return None
+        if judged:
+            self._eager_key(key, why, judge.short)
+        elif why and self.building != LANDED[0]:
+            self._unrecorded(key, why)
+        return self._eager(size, why or self.unrecorded.get(key, ""))
+
+    def _pool_key(self, key: _Key) -> str:
+        """Where this machine keeps the pool `key`'s graph measured (`execution.rungs`): the
+        model, the slots' layout and the key, and the request's models ("" outside a request)."""
+        from cozy_runtime.internal.execution import rungs  # with Torch
+        from cozy_runtime.internal.execution.catch import CURRENT as REQUEST
+
+        request = REQUEST.get()
+        if request is None:
+            return ""
+        site = f"lm:{type(self.model).__name__}:{self.capacity}:{self.width}:{key}"
+        return rungs.key(site, sorted(request.current), _set(self.domain).device)
+
+    def _check_bytes(self, size: int, drafted: bool, writes: list[torch.Tensor] | None) -> int:
+        """What a new graph's check holds beside its pool (`_verify`): the state its step writes,
+        saved and replayed (`_Before`), and of the key buffers the positions it reaches. Before
+        its capture (`writes` None) every key buffer it may write, and no other tensor."""
+        state = self._token_state(drafted)
+        others: list[torch.Tensor] = []
+        if writes is None:
+            keyed = self._keyed()
         else:
-            self._advance(size)
-            self.eager += 1
+            keyed, others = _beyond(writes, state, self._keyed())
+        whole = sum(t.nbytes for t in state)
+
+        def position(buffer: torch.Tensor) -> int:  # `[rows, heads, positions, width]`
+            return buffer.nbytes // max(int(buffer.shape[0]) * int(buffer.shape[2]), 1)
+
+        model_keys = [
+            buffer
+            for layer in _layers(_set(self.cache))
+            if isinstance(layer, _Keys)
+            for buffer in (layer.keys, layer.values)
+        ]
+        kept = sum(size * STEP_SLOTS * position(buffer) for buffer in keyed)
+        written = sum(size * position(buffer) for buffer in model_keys)
+        return 2 * whole + sum(t.nbytes for t in others) + kept + written
 
     def _token_state(self, drafted: bool) -> list[torch.Tensor]:
         """What a step writes but its keys, each slot of which it writes before reading; a drafted
         step's head state, mask and key count too."""
-        state = [self.ids, self.mask, self.out, self.n, self.done, self.seen, self.length]
+        state = [self.ids, self.mask, self.out, self.n, self.done, self.counts, self.length]
         state.append(self.position)
         if drafted:
             state += [self.hidden, self.dmask, self.dkeys.cumulative_length]
@@ -3255,26 +3501,27 @@ class _Engine:
         on the device (`writes`, its capture's), not only `_token_state`: the draft head's keys and
         values, which a replay writes ahead of the eager step, made Klein's check fail a sound
         graph (cr-283). Of a key buffer that is the slots a step reaches, never the buffer
-        (`_Before`), and all of it goes as the check ends. A difference discards the graph and
-        explains itself (`_explain`)."""
+        (`_Before`), and all of it goes as the check ends. What it holds beside the pool was judged
+        before its capture (`_Judge`, `_check_bytes`). As a component graph's check (graphs'
+        rule, cr-333), it is refused rather than given varena's last resort: refused, the graph
+        goes and the token decodes eagerly from the state before it, the key judged again once the
+        card has more room. A difference discards the graph and explains itself (`_explain`)."""
         domain = _set(self.domain)
         state, stream = self._token_state(key[2]), torch.cuda.current_stream(domain.device)
         start: _Before | None = None
         replayed: list[torch.Tensor] = []
         try:
             try:
-                at = self.length[:size].clone()
-                start = self._before(state, writes, at)
-                vt.replay(graph, stream=stream)  # its pool is held since its capture
-                replayed = [*(value.clone() for value in state), *self._written(size, at)]
-                start.restore()
-                self._advance(size)
+                with _fallback():
+                    at = self.length[:size].clone()
+                    start = self._before(state, writes, at)
+                    vt.replay(graph, stream=stream)  # its pool is held since its capture
+                    replayed = [*(value.clone() for value in state), *self._written(size, at)]
+                    start.restore()
+                    self._advance(size)
             except Exception as exc:
                 if not _short_of_room(exc):
                     raise
-                # No room to check it beside its held pool (cr-319: Qwen3.6-27B on a 4090 failed
-                # the run here): the graph and its pool go, and this token and its key's later
-                # ones decode eagerly, from the state before it.
                 if start is not None:
                     start.restore()
                     start.release()
@@ -3283,16 +3530,14 @@ class _Engine:
                 why = no_room(domain.device, "its graph's check", 0, exc)
                 _unwind(exc)
                 _answered(exc)
-                self._unrecorded(key, f"{why}: it decodes eagerly")
-                self._advance(size)
-                self.eager += 1
+                self._eager_key(key, f"{why}: it decodes eagerly")
+                self._eager(size, why)
                 return
             self.eager += 1
             why = vt.replay_differs([*state, *self._written(size, at)], replayed)
             if why:
-                why += "; " + self._explain(
-                    key[2], size, state, start, at, replayed, ops, launch, graph
-                )
+                said = self._explain(key, size, state, start, at, replayed, ops, launch, graph)
+                why += "; " + said
                 self._discard(key, graph, stream)
                 self._unrecorded(key, why, "replay_mismatch")
             elif _graphs.AUDIT and start.beyond(len(state))[0]:
@@ -3340,7 +3585,7 @@ class _Engine:
 
     def _explain(
         self,
-        drafted: bool,
+        key: _Key,
         size: int,
         state: list[torch.Tensor],
         start: _Before,
@@ -3354,28 +3599,35 @@ class _Engine:
         cuda-graph-correctness.md §5.3, cr-283): the step as written again from the same state,
         then on its capture's stream and leases, its ops and kernels beside its capture's, and its
         graph replayed again (a replay that repeats froze something at capture; one that doesn't
-        reads memory that changed). The last run is the check's eager step again, which serves."""
+        reads memory that changed). The last run is the check's eager step again, which serves.
+        It runs only where the card holds its four copies of the step's state and one more step
+        beside what is live; else the check's eager step serves, unexplained."""
 
         def run(on_capture: bool, mode: object = None) -> list[torch.Tensor]:
             start.restore()
             with (
-                self._graph_memory(drafted) if on_capture else nullcontext(),
+                self._on_domain() if on_capture else nullcontext(),
                 cast("AbstractContextManager[object]", mode or nullcontext()),
             ):
                 self._advance(size)
             return [*(value.clone() for value in state), *self._written(size, at)]
 
+        copy = sum(t.nbytes for t in replayed)
+        need = 4 * copy + self.peaks.get(key, 0)
+        if (room := self._room()) < need:
+            return f"no room to run the step again: {_gib(need)} beside {_gib(room)} left"
         here = [*(value.clone() for value in state), *self._written(size, at)]
         mode, written = observe.trace(torch)
         served = False
         try:
-            start.restore()
-            vt.replay(graph, stream=torch.cuda.current_stream())
-            twice = [*(value.clone() for value in state), *self._written(size, at)]
-            again = run(False, mode)
-            on_stream = run(True)
-            run(False)
-            served = True
+            with _fallback():  # refused, the explanation stops short
+                start.restore()
+                vt.replay(graph, stream=torch.cuda.current_stream())
+                twice = [*(value.clone() for value in state), *self._written(size, at)]
+                again = run(False, mode)
+                on_stream = run(True)
+                run(False)
+                served = True
         except Exception as exc:
             if not _short_of_room(exc):
                 raise
@@ -3409,7 +3661,7 @@ class _Engine:
         """A recorded graph goes, and its pool with the last of them."""
         stream.synchronize()
         if len(self.graphs) == 1:
-            self._pool(False)  # the pool's last graph goes: its use ends while it owns it
+            self._unlease()  # the pool's last graph goes: its use ends while it owns it
         del self.graphs[key]
         graph.reset()
         if not self.graphs:
@@ -3426,21 +3678,23 @@ class _Engine:
             for event in self.completions.values():
                 event.synchronize()
             self.completions.clear()
-            self._pool(False)
+            self._unlease()
             self.retired_graphs += len(self.graphs)
             for graph in self.graphs.values():
                 graph.reset()
             if self.pool is not None:
                 close_pool(self.pool, _set(self.domain).device)
-            self.graphs, self.warmed, self.unrecorded, self.peaks = {}, set(), {}, {}
-            self.undrafted = False
-            self.pool = None
+            self.graphs, self.pool = {}, None
+        self._unlease()
+        # What each key measured and was judged by goes with them: the next step measures again.
+        self.warmed, self.unrecorded, self.peaks, self.judged = set(), {}, {}, {}
+        self.undrafted = False
 
     def _pool(self, hold: bool) -> None:
-        """Hold the graphs' pool mapped for the rows decoding (`vt.prepare_pool(pool, 0)`), or
-        end that use so it may go idle (`vt.record_pool_stream`). Taken at a call's admission,
-        before its prefill, and after a capture; let go when no row decodes. Only an admission's
-        take can need room: it refuses there (`Exhausted`), never at a replay."""
+        """Hold the graphs' pool mapped for an admitted graph's replays (`vt.prepare_pool(pool,
+        0)`), or end that use so it may go idle (`vt.record_pool_stream`): taken with its lease
+        (`_lease`) and after a capture, let go with the lease before an eager step or a prefill.
+        Only the lease's take can need room: it refuses there (`Exhausted`), never at a replay."""
         if hold == self.pooled or self.pool is None:
             return
         if not self.graphs:  # nothing recorded owns it: no use to take or end
@@ -3492,34 +3746,28 @@ class _Engine:
             allowed = allowed.movedim(0, 1)
         return scores.masked_fill(~allowed, float("-inf"))
 
-    def _kept(self) -> int:
-        """The most logits a held sampling row keeps (`top_k`), 0 when none cuts: a step's
-        constant, so its graph takes `topk` of that many."""
-        rows = [row.request.sampling for row in self.slots if row is not None]
-        return min(max((s.top_k for s in rows if s.temperature > 0), default=0), self.vocab)
-
-    def _keep(self, scores: torch.Tensor, size: int) -> torch.Tensor:
-        """`scores` (`[size, ..., vocab]`, before the presence penalty) with each sampling row's
-        logits below its `top_k`th largest at -inf; a greedy row's (`top_k` 0) as they are."""
-        if not (most := self._kept()):
-            return scores
-        lead = (-1, *[1] * (scores.dim() - 1))
-        rows = self.top_k[:size]
-        at = (rows - 1).clamp(0, most - 1).view(lead).expand(*scores.shape[:-1], 1)
-        kth = scores.topk(most, dim=-1).values.gather(-1, at)
-        return scores.masked_fill((rows > 0).view(lead) & (scores < kth), float("-inf"))
+    def _penalized(
+        self, scores: torch.Tensor, size: int, ahead: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """`scores` (`[size, vocab]`, or a verify pass's `[size, span, vocab]`) after each row's
+        penalties (`sampler.penalized`), counting its output so far and `ahead`: the drafts before
+        each position, shaped as `scores`."""
+        counts, prompted = self.counts[:size], self.prompted[:size]
+        if scores.dim() == 3:
+            counts, prompted = counts[:, None], prompted[:, None]
+        if ahead is not None:
+            counts = counts + ahead
+        penalties = (self.presence[:size], self.frequency[:size], self.repetition[:size])
+        return sampler.penalized(scores, counts, prompted, *penalties)
 
     def _pick(
         self, scores: torch.Tensor, size: int, index: torch.Tensor, sampled: bool
     ) -> torch.Tensor:
-        """Each row's token from `scores` (`[size, ..., vocab]`): its argmax, or a sampling row's
-        draw (`_draw`) for the token at `index`."""
-        best = scores.argmax(-1)
-        if not sampled:
-            return best
-        temperature = self.temperature[:size]
-        drawn = _draw(scores, temperature, self.top_p[:size], self.seed[:size], index)
-        return torch.where((temperature > 0).view(-1, *[1] * (best.dim() - 1)), drawn, best)
+        """Each row's token from its penalized `scores` (`[size, ..., vocab]`) for the token at
+        `index` (`sampler.pick`)."""
+        temperature, top_p, top_k = self.temperature[:size], self.top_p[:size], self.top_k[:size]
+        min_p, seed = self.min_p[:size], self.seed[:size]
+        return sampler.pick(scores, temperature, top_p, top_k, min_p, seed, index, sampled)
 
     def _advance(self, size: int) -> None:
         if self._drafting(size):
@@ -3530,8 +3778,7 @@ class _Engine:
     def _select(self, logits: torch.Tensor, size: int) -> torch.Tensor:
         """Each live row's next token, on the device, in `ids` and `out`; a row that stops (a
         stop token, or its limit) is done. Returns the rows live before it."""
-        scores = self._keep(self._allowed(logits.float(), size, 0), size)
-        scores = scores - self.penalty[:size, None] * self.seen[:size]
+        scores = self._penalized(self._allowed(logits.float(), size, 0), size)
         done = self.done[:size]
         live = ~done
         n = self.n[:size]
@@ -3544,7 +3791,7 @@ class _Engine:
         stopped = (token[:, None] == self.stops[:size]).any(-1) | (n >= self.limit[:size])
         done |= stopped
         self.ids[:size].copy_(token[:, None])
-        self.seen[:size].scatter_reduce_(1, token[:, None], live.float()[:, None], "amax")
+        self.counts[:size].scatter_add_(1, token[:, None], live.float()[:, None])
         self.flag[:size].copy_(done, non_blocking=True)
         return live
 
@@ -3621,12 +3868,12 @@ class _Engine:
             hidden = _set(self.draft)(embed(token), before, at, view.draft, mask, rotary)
             if i + 1 < DEPTH:
                 self.dhidden[:size].copy_(hidden)
-        seen = self.seen[:size]
-        if i:  # and the drafts before it
-            seen = seen.scatter(1, self.drafts[:size, :i], 1.0)
         logits = _lm(model).get_output_embeddings()(hidden)[:, -1].float()
-        scores = self._keep(self._allowed(logits, size, i), size)
-        scores = scores - self.penalty[:size, None] * seen
+        drafted: torch.Tensor | None = None
+        if i:  # the drafts before it count as generated
+            drafts, ones = self.drafts[:size, :i], torch.ones_like(logits[:, :i])
+            drafted = torch.zeros_like(logits).scatter_add_(1, drafts, ones)
+        scores = self._penalized(self._allowed(logits, size, i), size, drafted)
         token = self._pick(scores, size, self.n[:size] + i, self._sampled())
         self.drafts[:size, i].copy_(token)
         if self._constrained():  # the host's, for what may follow it
@@ -3670,15 +3917,13 @@ class _Engine:
         try:
             with _taking(model) as taken, _RowByRow():
                 scores: torch.Tensor = model(**kwargs).logits[:, -span:].float()
-            scores = self._keep(self._allowed(scores, size, slice(0, span)), size)
+            scores = self._allowed(scores, size, slice(0, span))
         finally:
             _VERIFY.reset(reset)
-        # row j has seen the drafts before it
+        # position j counts the drafts before it as generated
         ahead = torch.zeros_like(scores).scatter_(2, drafted[..., None], 1.0).cumsum(1)
         ahead = torch.cat([torch.zeros_like(ahead[:, :1]), ahead[:, :-1]], dim=1)
-        scores = scores - self.penalty[:size, None, None] * torch.maximum(
-            self.seen[:size, None], ahead.clamp(max=1)
-        )
+        scores = self._penalized(scores, size, ahead)
         best = self._pick(scores, size, n[:, None] + steps[None], sampled)
         kept = (best[:, :depth] == drafted).long().cumprod(-1).sum(-1)
         valid = (steps[None] <= kept[:, None]) & live[:, None]
@@ -3692,7 +3937,7 @@ class _Engine:
         width = self.out.shape[1]
         at = at.clamp(max=width - 1)
         self.out[:size].scatter_(1, at, torch.where(keep, tokens, self.out[:size].gather(1, at)))
-        self.seen[:size].scatter_reduce_(1, best, keep.float(), "amax")
+        self.counts[:size].scatter_add_(1, best, keep.float())
         last = (made - 1).clamp(min=0)
         self.ids[:size].copy_(
             torch.where(live[:, None], best.gather(1, last[:, None]), self.pad[:size, None])
@@ -3834,6 +4079,39 @@ class _Before:
         self.whole, self.keyed, self.saved, self.kept = [], [], [], []
 
 
+class _Judge:
+    """A key's graph rung (cr-305's rule, the one diffusion's graphs take through `capture`'s
+    `fits`): the weights its step reads, as its lease pinned them, its pool, what is live, one
+    more eager step (its check's, beside the pool: the key's first step, measured) and the copies
+    its check holds (`_check_bytes`), against the card less what else was pinned before the lease,
+    what is live read then too (a pool the lease maps is the pool's). "" when they fit, else why,
+    with the numbers; a pool found too large is remembered for the machine (`execution.rungs`), so
+    the next process judges by it."""
+
+    def __init__(self, engine: _Engine, before: Room, step: int, check: int, pool_key: str) -> None:
+        pinned = vt.room(_set(engine.domain).device)["pinned"]
+        #: what the step's lease pinned: the weights its graph reads, as the card holds them
+        self.weights = max(pinned - before["pinned"], 0)
+        self.card = before["capacity"] - before["pinned"]
+        self.live, self.step, self.check, self.key = before["working_live"], step, check, pool_key
+        #: by how much the last pool judged didn't fit
+        self.short = 0
+
+    def __call__(self, pool: int) -> str:
+        from cozy_runtime.internal.execution import rungs  # with Torch
+
+        need = self.weights + pool + self.live + self.step + self.check
+        if need <= self.card:
+            return ""
+        self.short = need - self.card
+        if self.key and pool > rungs.pool(self.key):
+            rungs.put(self.key, pool)
+        return (
+            f"its graph's {_gib(self.weights)} of weights + {_gib(pool)} pool + {_gib(self.live)} "
+            f"live + {_gib(self.step)} step + {_gib(self.check)} check exceed {_gib(self.card)}"
+        )
+
+
 def _unwind(exc: BaseException) -> None:
     """The refused attempt's frames and tensors go before anything counts room again."""
     from cozy_runtime.internal.execution import catch
@@ -3848,6 +4126,14 @@ def _short_of_room(exc: BaseException) -> bool:
     path gives up, so each is that path's cue, never the call's end (cr-331: an edit's vision tower
     refused beside 21.4 GiB leased on a 4090 failed the call)."""
     return is_capacity(exc) or isinstance(exc, DoesNotFit)
+
+
+def _fallback() -> AbstractContextManager[object]:
+    """What the engine runs with a slower path behind a refusal (eager, undrafted, Transformers'
+    loop): its allocations are refused, never given varena's last resort."""
+    from cozy_runtime.internal.execution import catch
+
+    return catch.fallback(True)
 
 
 def _answered(exc: BaseException) -> None:

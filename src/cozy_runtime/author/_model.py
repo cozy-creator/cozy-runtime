@@ -66,6 +66,7 @@ from cozy_runtime.author._loader import (
     Mode,
     ModelFitRefused,
     Scheduler,
+    authored,
     loading,
 )
 from cozy_runtime.author._stage_memo import StageMemo, is_memoized, memoized
@@ -412,8 +413,9 @@ class Residency(Protocol):
 #: A component's root module -> the residency that places it and the component's name, so a
 #: Runtime mechanism handed the module (`cozy_runtime.lm`) reaches its placement.
 PLACED: weakref.WeakKeyDictionary[object, tuple[Residency, str]] = weakref.WeakKeyDictionary()
-#: Kernel builds this process loaded after it started (a boot build landing): calls may take a
-#: faster path from each on, so graphs record them again. None loads while a graph records.
+#: Kernel builds this process loaded after it started (a boot build landing), and builds that
+#: ended failed: calls may take a faster path from each on, or the fallback a graph refused while
+#: the build ran, so graphs record them again. None loads while a graph records.
 LANDED: list[int] = [0]
 #: The attribute Runtime sets on a forward wrapper that calls the class's forward unchanged.
 TRANSPARENT = "_cozy_transparent"
@@ -660,9 +662,10 @@ _DETERMINISTIC_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 DETERMINISTIC: list[Callable[[], AbstractContextManager[None]]] = [nullcontext]
 
 
-#: What a seal's `enter` hands its `leave`: the refusal count, finer splits and shared-scope count
-#: at entry, or None when nothing reads refusals (`internal/contract._Scopes`).
-type Sealing = tuple[int, int, int] | None
+#: What a seal's `enter` hands its `leave`: at entry, the refusal count, those a cheaper step
+#: answered, those a capture's regrowth answered and the shared-scope count, or None when nothing
+#: reads refusals (`internal/contract._Scopes`).
+type Sealing = tuple[int, int, int, int] | None
 
 
 class Sealed(Protocol):
@@ -674,6 +677,14 @@ class Sealed(Protocol):
 #: package may not move, a refusal it returned past), installed when the executor seals torch.
 CONTRACT: list[Sealed | None] = [None]
 
+#: Where a group runs a stage (`internal/parallel/spmd.place`): on one of its GPUs, its result
+#: crossing to the others, or on every GPU. Installed by the executor of a group; None: here.
+type Place = Callable[
+    [object, str, tuple[str, ...], tuple[object, ...], dict[str, object], Callable[[], object]],
+    object,
+]
+PLACE: list[Place | None] = [None]
+
 
 def deterministic(model: object, method: str) -> bool:
     """Whether `model.method` runs under deterministic cuDNN: it declares `deterministic=True`,
@@ -683,6 +694,11 @@ def deterministic(model: object, method: str) -> bool:
 
 def _declares_deterministic(model: object, method: str) -> bool:
     return getattr(getattr(type(model), method, None), "__deterministic__", False) is True
+
+
+def open_stage() -> bool:
+    """Whether a component-use scope (a stage) is open in this context."""
+    return bool(_LOCAL_SCOPES.get() or _REMOTE_SCOPES.get())
 
 
 def remote_scope(model: object) -> tuple[str, tuple[str, ...]] | None:
@@ -722,6 +738,8 @@ def uses_components(
         wrapper = _async_wrapper(fn, components) if _is_async(fn) else _sync_wrapper(fn, components)
         if memo:
             wrapper = memoized(fn, wrapper, components, is_async=_is_async(fn))
+        if not _is_async(fn):
+            wrapper = _placed(fn, wrapper, components)
         declared: _Declared = cast("_Declared", wrapper)
         declared.__uses_components__ = components
         declared.__deterministic__ = deterministic
@@ -834,6 +852,25 @@ def _sync_wrapper[M: _ScopedModel, **P, R](
             return result
 
     return wrapper
+
+
+def _placed[M: _ScopedModel, **P, R](
+    fn: Callable[Concatenate[M, P], R],
+    wrapper: Callable[Concatenate[M, P], R],
+    components: tuple[str, ...],
+) -> Callable[Concatenate[M, P], R]:
+    """The stage, where its group runs it (`PLACE`): outside every lookup and scope, so a GPU
+    that receives its result fetches, holds and computes nothing for it."""
+
+    @functools.wraps(wrapper)
+    def placed(self: M, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        place = PLACE[0]
+        if place is None:
+            return wrapper(self, *args, **kwargs)
+        run = functools.partial(wrapper, self, *args, **kwargs)
+        return cast("R", place(self, fn.__name__, components, args, kwargs, run))
+
+    return placed
 
 
 def _async_wrapper[M: _ScopedModel, **P, R](
@@ -1497,9 +1534,11 @@ class ModelRegistry:
                     stack.enter_context(self._substrate())
                 began = time.perf_counter()
                 with loading(loader):
-                    model.load(loader)
+                    authored(model.load, loader)
                 loaded = time.perf_counter()
             exited = time.perf_counter()
+            # The fill and the Runtime's registration, once the construction has ended (`_commit`).
+            loader._commit()
             records = loader.records()
             if not records:
                 raise ConformanceError(

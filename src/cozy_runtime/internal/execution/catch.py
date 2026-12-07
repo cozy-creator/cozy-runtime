@@ -22,10 +22,11 @@ from typing import TYPE_CHECKING, Protocol, cast
 import tensorfs.varena.torch as vt
 import torch
 from tensorfs import varena
+from tensorfs.varena import _runtime as native
 from torch import Tensor, nn
 
 from cozy_runtime.author._context import CURRENT as ATTEMPT
-from cozy_runtime.author._errors import ROOM, DoesNotFit, is_capacity
+from cozy_runtime.author._errors import ROOM, DoesNotFit, is_capacity, outside_books
 from cozy_runtime.author._model import TRANSPARENT
 from cozy_runtime.internal.execution import phase, sizing
 from cozy_runtime.internal.residency import PASS_SHAPE, Model, Request
@@ -51,6 +52,13 @@ CURRENT: ContextVar[Request | None] = ContextVar("cozy_execution_request", defau
 #: Below this a whole op runs unasked: the allocator's reclaim makes its room, and three native
 #: calls cost more than a cut could save (an SDXL UNet's hundred small convs, in every eager step).
 _SMALL = 64 << 20
+
+
+def small(need: sizing.Need) -> bool:
+    """A whole op this small runs unasked, whatever the room (`_SMALL`)."""
+    return sum(need(0)) < _SMALL
+
+
 #: Native leaves do not nest and this process has one device: a site that finds this held, in
 #: another site's leaf on any thread, runs inside that leaf's observation.
 LEAF = threading.Lock()
@@ -102,11 +110,12 @@ def _capturing() -> bool:
 
 
 def useful(sizes: Sequence[Sequence[int]]) -> list[Sequence[int]]:
-    """The levels worth listing: down to the first within 1/64 of the finest's bytes (the whole
-    output is the need by then) or at 1/64 of the whole's. Finer only adds launches."""
-    least, whole = sum(sizes[-1]), sum(sizes[0])
-    floor = max(least + least // 64, whole // 64)
-    return list(sizes[: next(n for n, row in enumerate(sizes) if sum(row) <= floor) + 1])
+    """The levels worth listing: every one down to the site's finest, except past the first
+    within 1/64 of the finest's bytes, where a whole output is the need and finer only adds
+    launches. A site whose need is its windows lists them down to one."""
+    least = sum(sizes[-1])
+    last = next(n for n, row in enumerate(sizes) if sum(row) <= least + least // 64)
+    return list(sizes[: last + 1])
 
 
 def owners(request: Request) -> tuple[Model | Request, ...]:
@@ -166,16 +175,21 @@ def _room_line() -> str:
         if not torch.cuda.is_initialized():
             return "a card this process has not started"
         device = torch.cuda.current_device()
-        read = getattr(vt, "refusal", None)  # a TensorFS that keeps its refusals' room
-        refused = cast("Mapping[str, int] | None", read(device) if read is not None else None)
+        refused = cast("Mapping[str, int] | None", vt.refusal(device))
         holders = _holders(device, refused)
     except Exception as exc:  # the line only describes the failure; it never replaces it
         return f"a room that could not be read ({type(exc).__name__})"
     if refused is None:
         return f"{holders} now"
-    if refused["offered"]:
-        return f"{holders}, every evictable byte offered"
-    return f"{holders}, its graph pool short"
+    if not refused["offered"]:
+        return f"{holders}, its graph pool short"
+    if limit := refused.get("host_limit", 0):  # varena's last resort was refused host memory too
+        return (
+            f"{holders}, every evictable byte offered, and host memory too: "
+            f"{_gib(refused['host_free'])} free under its {_gib(limit)} limit for "
+            f"{_gib(refused['host_wanted'])} more"
+        )
+    return f"{holders}, every evictable byte offered"
 
 
 if not ROOM:
@@ -196,12 +210,81 @@ def refuse(device: int, name: str, level: str, need: int, exc: BaseException) ->
     )
 
 
-def select(
-    device: int, key: str, name: str, menu: Sequence[tuple[str, Sequence[int]]], stream: int
-) -> Selection:
-    """The level native selection takes, its room made; `DoesNotFit` where none can have it."""
+def fallback(on: bool) -> AbstractContextManager[object]:
+    """Allocations inside with a cheaper way out than varena's last resort, pinned host memory the
+    card reads over the link: a finer level of a pure op, a split's whole on host, a library's own
+    smaller choice, a graph that goes. A refusal then comes back here, the cheaper step runs, and
+    varena counts it answered. An enclosing one holds inside."""
+    scope = getattr(vt, "fallback", None)  # a TensorFS with the last resort
+    return scope(on) if scope is not None else nullcontext()
+
+
+def _attempt[T](run: Callable[[int], T], level: int, finer: bool, pure: bool, device: int) -> T:
+    """`run(level)`, its cheaper ways out first. Package code runs once. A pure op with a finer level
+    is refused for it (`retry`, `nested`). One at its last level first leaves a refusal to the
+    libraries it calls (cuDNN's next plan, cr-324), and runs again for varena's last resort only if
+    one escapes: their own choice costs less than a workspace over the link. One whose library or
+    the driver refused its own allocation, outside varena's books, runs once more if varena freed
+    room for the driver from what is idle (var-040: a library's first use on a full card)."""
+    if not pure:
+        return run(level)
     try:
-        selection: Selection = vt.split_select(device, key, menu, stream=stream)
+        return _cheaper(run, level, finer)
+    except BaseException as exc:
+        if not (outside_books(exc) and _driver_room(device)):
+            raise
+        _unwind(exc)
+    print(f"cozy-runtime: a library refused its own allocation at {level}: again", file=sys.stderr)
+    if (request := CURRENT.get()) is not None:
+        request.retries += 1
+    return _cheaper(run, level, finer)
+
+
+def _driver_room(device: int) -> bool:
+    """Room for the driver freed from what is idle; False if none came free or varena can't say."""
+    try:
+        return native.make_driver_room(device)
+    except Exception:
+        return False
+
+
+def _cheaper[T](run: Callable[[int], T], level: int, finer: bool) -> T:
+    if finer or getattr(vt, "fallback", None) is None:
+        with fallback(finer):
+            return run(level)
+    try:
+        with fallback(True):
+            return run(level)
+    except BaseException as exc:
+        if not is_capacity(exc) or outside_books(exc):
+            raise
+        _unwind(exc)
+    return run(level)
+
+
+def library[T](run: Callable[[], T]) -> T:
+    """A pure library op outside a cut (`_conv_bands` on one unit, a fused conv's eager path):
+    first leaves a refusal to the library's own smaller plan (`fallback`), and runs again for
+    varena's last resort only if one escapes."""
+    request = CURRENT.get()
+    if request is None or not request.memory.cuda or _capturing():
+        return run()
+    return _attempt(lambda _: run(), 0, False, True, request.memory.device.index or 0)
+
+
+def select(
+    device: int,
+    key: str,
+    name: str,
+    menu: Sequence[tuple[str, Sequence[int]]],
+    stream: int,
+    behind: bool = False,
+) -> Selection:
+    """The level native selection takes, its room made; `DoesNotFit` where none can have it and a
+    cheaper step stands `behind` the refusal, else the level nearest to fitting (varena's floor)."""
+    try:
+        with fallback(behind):
+            selection: Selection = vt.split_select(device, key, menu, stream=stream)
         return selection
     except varena.Exhausted as exc:  # a decision, not a failure: nothing has run
         raise refuse(device, name, "its finest split", sum(menu[-1][1]), exc) from exc
@@ -215,12 +298,15 @@ def begin(
     level: int,
     selection: Selection,
     stream: int,
+    behind: bool = False,
 ) -> int:
     """Open `level`'s native observation; `DoesNotFit` where its room is gone since selection
-    (another program took it, and the core's wait for it ran out)."""
+    (another program took it, and the core's wait for it ran out) and a cheaper step stands
+    `behind` the refusal, else it opens short (varena's floor)."""
     phase.choice()
     try:
-        return phase.begin_split(device, key, str(level), selection, stream=stream)
+        with fallback(behind):
+            return phase.begin_split(device, key, str(level), selection, stream=stream)
     except varena.Exhausted as exc:  # before the op runs
         raise refuse(device, name, f"split level {level}", sum(menu[level][1]), exc) from exc
 
@@ -244,17 +330,46 @@ def note(
         }
 
 
+@contextmanager
+def timed(request: Request, key: str, level: int, device: int) -> Iterator[None]:
+    """A call's span, for its site's `time` in the run record (`Request.split_spans`): two events on
+    its stream, read once the GPU passed them, and the calling thread's nanoseconds. A refused try
+    counts at its level too: its work was spent."""
+    stream = torch.cuda.current_stream(device)
+    start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record(stream)
+    began = time.perf_counter_ns()
+    try:
+        yield
+    finally:
+        stop.record(stream)
+        request.split_spans.append((key, str(level), start, stop, time.perf_counter_ns() - began))
+        request.split_times()
+
+
 def cut[T](
-    name: str, finest: int, need: sizing.Need, run: Callable[[int], T], *, pure: bool = True
+    name: str,
+    finest: int,
+    need: sizing.Need,
+    run: Callable[[int], T],
+    *,
+    pure: bool = True,
+    behind: bool = False,
 ) -> T:
     """`run(level)` for a call that cuts itself into 2^level pieces down to `finest` (FFN tokens,
     attention pieces, a norm's or a conv's bands, a package's split). Without native memory, or
     small, it runs whole; inside a capture, at this key's last level; inside another site's leaf,
-    at the level the card's free room takes now (`nested`)."""
+    at the level the card's free room takes now (`nested`). `behind`: a cheaper step stands behind
+    a level refused before it runs (a split's whole on host), so selection refuses for it."""
     checkpoint()
     request = CURRENT.get()
     native = request is not None and request.memory.cuda
-    if not (native or _capturing()) or sum(need(0)) < _SMALL:
+    if not (native or _capturing()):
+        return run(0)
+    if small(need):
+        if native and not _capturing():
+            assert request is not None
+            return _attempt(run, 0, False, pure, request.memory.device.index or 0)
         return run(0)
     menu = tuple(
         (str(level), row) for level, row in enumerate(useful([need(n) for n in range(finest + 1)]))
@@ -272,16 +387,17 @@ def cut[T](
             return run(LEVELS.get(key, 0))
         request.memory.remember_working_phase(key, owners(request))
         stream = int(torch.cuda.current_stream(device).cuda_stream)
-        selection = select(device, key, name, menu, stream)
+        selection = select(device, key, name, menu, stream, behind)
         while True:
             level = int(selection["choice_id"])
-            token = begin(device, key, name, menu, level, selection, stream)
+            token = begin(device, key, name, menu, level, selection, stream, behind)
             LEVELS[key] = level
             note(request, key, name, level, selection)
             try:
-                result = run(level)
+                with timed(request, key, level, device):
+                    result = _attempt(run, level, level + 1 < len(menu), pure, device)
             except BaseException as exc:
-                again = retry(device, key, name, menu, level, token, stream, exc, pure)
+                again = retry(device, key, name, menu, level, token, stream, exc, pure, behind)
                 if again is None:
                     if is_capacity(exc):  # the run record names it: a package's `holds` was short
                         request.working_splits[key]["refused"] = {"level": level, "pure": pure}
@@ -312,16 +428,14 @@ def nested[T](
     use: what is unmapped, cached or held by idle weights, which varena reclaims for it. A pure op
     refused there runs again a level finer, the windows of the leaf around it kept (cr-305: H3's
     upscale ran its MLP whole inside a window and ran out). The last level's refusal stands."""
-    device = request.memory.device.index or 0
-    room = vt.room(device)
-    usable = int(room["capacity"]) - int(room["working_live"]) - int(room["pinned"])
-    fitting = next((at for at, (_, row) in enumerate(menu) if sum(row) <= usable), len(menu) - 1)
-    level = max(fitting, _NESTED.get(key, 0))
+    level = max(_fitting(request, menu), _NESTED.get(key, 0))
     while True:
         LEVELS[key] = level
         note(request, key, name, level)
+        device = request.memory.device.index or 0
         try:
-            return run(level)
+            with timed(request, key, level, device):
+                return _attempt(run, level, level + 1 < len(menu), pure, device)
         except BaseException as exc:
             if not (pure and is_capacity(exc)) or level + 1 >= len(menu):
                 raise
@@ -334,6 +448,15 @@ def nested[T](
         level = _NESTED[key] = level + 1
 
 
+def _fitting(request: Request, menu: Sequence[tuple[str, Sequence[int]]]) -> int:
+    """The coarsest level of `menu` whose need the card's room holds now, else the finest: the card
+    less what is live and the weights in use (what is unmapped, cached or held by idle weights,
+    varena reclaims for it)."""
+    room = vt.room(request.memory.device.index or 0)
+    usable = int(room["capacity"]) - int(room["working_live"]) - int(room["pinned"])
+    return next((at for at, (_, row) in enumerate(menu) if sum(row) <= usable), len(menu) - 1)
+
+
 def retry(
     device: int,
     key: str,
@@ -344,6 +467,7 @@ def retry(
     stream: int,
     exc: BaseException,
     pure: bool,
+    behind: bool = False,
 ) -> Selection | None:
     """Close the failed leaf. For a pure op whose leaf varena refused memory, varena's answer: the
     finer level to run again at, its room made (`stats.retries`; a short estimate), or None,
@@ -353,7 +477,8 @@ def retry(
         return None
     _unwind(exc)
     try:
-        again: Selection | None = vt.split_refused(device, key, str(level), stream=stream)
+        with fallback(behind):
+            again: Selection | None = vt.split_refused(device, key, str(level), stream=stream)
     except varena.Exhausted as refused:
         raise refuse(device, name, "every finer split", sum(menu[-1][1]), refused) from exc
     if again is not None:
@@ -363,10 +488,19 @@ def retry(
     return again
 
 
-def refusals(device: int) -> Callable[[], tuple[int, Request | None]]:
-    """varena's count of allocations it refused on `device`, with the request whose Retries it
-    excludes, for the package contract's scopes."""
-    return lambda: (vt.ooms(device), CURRENT.get())
+def refusals(device: int) -> Callable[[], tuple[int, int, Request | None]]:
+    """varena's count of allocations it refused on `device`, of them those a cheaper step answered
+    (inside `fallback`: `vt.answered`; on a TensorFS without that count, the Runtime's retries), and
+    the request, for the package contract's scopes."""
+    answered = getattr(vt, "answered", None)  # a TensorFS that counts them
+
+    def read() -> tuple[int, int, Request | None]:
+        request = CURRENT.get()
+        if answered is not None:
+            return vt.ooms(device), answered(device), request
+        return vt.ooms(device), request.retries if request is not None else 0, request
+
+    return read
 
 
 def _unwind(exc: BaseException) -> None:
@@ -418,19 +552,24 @@ def fixed(name: str, finest: int, need: sizing.Need) -> Fixed:
     """The level of a cut into 2^level pieces down to `finest` that a loop keeps throughout,
     chosen now by native selection, its room made, no coarser than one a piece was refused at;
     `DoesNotFit` where none can have it. Without native memory, or small, whole; inside a
-    capture or another site's leaf, the key's last."""
+    capture, the key's last; inside another site's leaf (a loop in a split's window), as a nested
+    cut chooses: the coarsest layout the card's room holds now, no coarser than one refused."""
     checkpoint()
     request = CURRENT.get()
     native = request is not None and request.memory.cuda
-    if not (native or _capturing()) or sum(need(0)) < _SMALL:
+    if not (native or _capturing()) or small(need):
         return Fixed(0)
     menu = tuple(
         (str(level), row) for level, row in enumerate(useful([need(n) for n in range(finest + 1)]))
     )
     key = f"{name}:{hash(menu):x}"
-    if not native or not LEAF.acquire(blocking=False):
+    if not native or _capturing():
         return Fixed(LEVELS.get(key, 0))
     assert request is not None
+    if not LEAF.acquire(blocking=False):
+        level = LEVELS[key] = max(_fitting(request, menu), _REFUSED.get(key, 0))
+        note(request, key, name, level)
+        return Fixed(level, key, name, len(menu))
     try:
         device = request.memory.device.index or 0
         if not vt.split_context(device)["eligible"]:

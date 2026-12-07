@@ -48,6 +48,7 @@ from PIL import Image
 
 import cozy_runtime.author._color as _color
 from cozy_runtime._cpus import cpus
+from cozy_runtime.author._decode import frame_clock
 from cozy_runtime.author._errors import OutputError
 
 if TYPE_CHECKING:
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from av.rational import AVRational
     from av.stream import Stream
     from av.video.frame import VideoFrame
+    from av.video.reformatter import ColorRange, Colorspace, VideoReformatter
     from torch import Tensor
 
     from cozy_runtime.canonical_json import JsonValue
@@ -235,6 +237,61 @@ def even_rgb(rgb: bytes, width: int, height: int) -> bytes:
         return rgb if not height % 2 else rgb[: width * (height - 1) * 3]
     image = Image.frombuffer("RGB", (width, height), rgb, "raw", "RGB", 0, 1)
     return image.crop((0, 0, width - 1, height - height % 2)).tobytes()
+
+
+def yuv_frame(
+    av: ModuleType,
+    reformatter: VideoReformatter,
+    rgb: bytes,
+    width: int,
+    height: int,
+    *,
+    size: tuple[int, int],
+    pix_fmt: str,
+    tags: tuple[int, int, int],
+    colorspace: Colorspace,
+    color_range: ColorRange,
+) -> VideoFrame:
+    """A full-range RGB8 frame as an encoder's `pix_fmt` frame of `size`, in its colour matrix and
+    range; `tags` are its primaries, transfer and matrix."""
+    expected = width * height * 3
+    if len(rgb) != expected:
+        raise OutputError(
+            f"streaming RGB frame is {len(rgb)} bytes, expected {expected}", code="frame_shape"
+        )
+    frame = av.VideoFrame(width, height, "rgb24")
+    frame.color_primaries, frame.color_trc, frame.colorspace = tags
+    frame.color_range = 2  # immutable RGB events are full-range.
+    plane = frame.planes[0]
+    if plane.line_size == width * 3:
+        plane.update(rgb)
+    else:
+        padded = bytearray()
+        pad = b"\x00" * (plane.line_size - width * 3)
+        stride = width * 3
+        for row in range(height):
+            padded += rgb[row * stride : (row + 1) * stride] + pad
+        plane.update(bytes(padded))
+    interpolation = (
+        av.video.reformatter.Interpolation.BILINEAR
+        | av.video.reformatter.Interpolation.ACCURATE_RND
+        | av.video.reformatter.Interpolation.BITEXACT
+    )
+    converted: VideoFrame = reformatter.reformat(
+        frame,
+        width=size[0],
+        height=size[1],
+        format=pix_fmt,
+        src_colorspace=colorspace,
+        dst_colorspace=colorspace,
+        src_color_range=av.video.reformatter.ColorRange.JPEG,
+        dst_color_range=color_range,
+        dst_color_trc=tags[1],
+        dst_color_primaries=tags[0],
+        interpolation=interpolation,
+        threads=x264_threads(),
+    )
+    return converted
 
 
 def snapshot_audio(waveform: object, max_output_bytes: int) -> tuple[Planar, int]:
@@ -666,21 +723,6 @@ def _copy_facts(path: Path) -> tuple[_CopyFacts, int]:
             raise _refuse_copy(f"{path.name} is not exactly one H.264 track")
         stream = streams[0]
         context = stream.codec_context
-        facts = (
-            bytes(context.extradata or b""),
-            int(context.width or 0),
-            int(context.height or 0),
-            Fraction(stream.average_rate or 0),
-            Fraction(stream.sample_aspect_ratio or 1),
-            stream.time_base,
-            int(context.color_primaries),
-            int(context.color_trc),
-            int(context.colorspace),
-            int(context.color_range),
-        )
-        if not facts[3] or (1 / (facts[3] * facts[5])).denominator != 1:
-            raise _refuse_copy("the frame rate is not a whole number of time-base ticks")
-        step = int(1 / (facts[3] * facts[5]))
         times: list[int] = []
         prior: int | None = None
         for packet in container.demux(stream):
@@ -697,8 +739,21 @@ def _copy_facts(path: Path) -> tuple[_CopyFacts, int]:
                 raise _refuse_copy(f"{path.name} has no monotone decode clock")
             prior = packet.dts
             times.append(packet.pts)
-        if sorted(times) != list(range(0, step * len(times), step)) or not times:
+        clock = frame_clock(stream, times)
+        if not times or clock.step is None or clock.rate is None or min(times) != 0:
             raise _refuse_copy(f"{path.name} is not on a zero-based fixed frame clock")
+        facts = (
+            bytes(context.extradata or b""),
+            int(context.width or 0),
+            int(context.height or 0),
+            clock.rate,
+            Fraction(stream.sample_aspect_ratio or 1),
+            stream.time_base,
+            int(context.color_primaries),
+            int(context.color_trc),
+            int(context.colorspace),
+            int(context.color_range),
+        )
         return facts, len(times)
 
 
@@ -874,43 +929,17 @@ class StreamingMP4Encoder:
             self._worker.start()
 
     def write_video(self, rgb: bytes) -> None:
-        expected = self.width * self.height * 3
-        if len(rgb) != expected:
-            raise OutputError(
-                f"streaming RGB frame is {len(rgb)} bytes, expected {expected}",
-                code="frame_shape",
-            )
-        frame = self._av.VideoFrame(self.width, self.height, "rgb24")
-        frame.color_primaries = self.color_primaries
-        frame.color_trc = self.color_transfer
-        frame.colorspace = self.color_matrix
-        frame.color_range = 2  # immutable RGB events are full-range.
-        plane = frame.planes[0]
-        if plane.line_size == self.width * 3:
-            plane.update(rgb)
-        else:
-            padded = bytearray()
-            pad = b"\x00" * (plane.line_size - self.width * 3)
-            stride = self.width * 3
-            for row in range(self.height):
-                padded += rgb[row * stride : (row + 1) * stride] + pad
-            plane.update(bytes(padded))
-        interpolation = (
-            self._av.video.reformatter.Interpolation.BILINEAR
-            | self._av.video.reformatter.Interpolation.ACCURATE_RND
-            | self._av.video.reformatter.Interpolation.BITEXACT
-        )
-        frame = self._reformatter.reformat(
-            frame,
-            format="yuv420p",
-            src_colorspace=self._colorspace,
-            dst_colorspace=self._colorspace,
-            src_color_range=self._av.video.reformatter.ColorRange.JPEG,
-            dst_color_range=self._color_range,
-            dst_color_trc=self.color_transfer,
-            dst_color_primaries=self.color_primaries,
-            interpolation=interpolation,
-            threads=x264_threads(),
+        frame = yuv_frame(
+            self._av,
+            self._reformatter,
+            rgb,
+            self.width,
+            self.height,
+            size=(self.width, self.height),
+            pix_fmt="yuv420p",
+            tags=(self.color_primaries, self.color_transfer, self.color_matrix),
+            colorspace=self._colorspace,
+            color_range=self._color_range,
         )
         frame.pts = self.video_frames
         frame.time_base = Fraction(self.frame_rate.denominator, self.frame_rate.numerator)
@@ -1292,7 +1321,8 @@ class FragmentedJoin:
                 pictures = (
                     [packet for packet in source.demux(stream) if packet.size] if video else []
                 )
-                step = int(1 / (Fraction(stream.average_rate) * stream.time_base))
+                facts = self._first[1]
+                step = int(1 / (facts[3] * facts[5]))
                 if pictures and self._delay is None:
                     self._delay = max(0, -int(pictures[0].dts))
                 times = {
@@ -1378,18 +1408,14 @@ def probe_mp4(path: Path) -> EncodedVideoFacts:
                 # Priming before zero is not audio; the edit list removes it on playback.
                 start = int(packet.pts)
                 audio_ticks += max(0, start + int(packet.duration or 0)) - max(0, start)
-        times.sort()
-        steps = {later - earlier for earlier, later in pairwise(times)}
-        if len(steps) > 1 or min(steps, default=1) <= 0:
+        clock = frame_clock(video, times)
+        if len(times) > 1 and clock.step is None:
+            steps = {later - earlier for earlier, later in pairwise(sorted(times))}
             raise OutputError(
                 f"encoded video frame clock is discontinuous: steps={sorted(steps)[:4]}",
                 code="output_probe",
             )
-        frame_rate = (
-            1 / (steps.pop() * Fraction(video.time_base))
-            if steps
-            else Fraction(video.average_rate or 0)
-        )
+        frame_rate = clock.rate or Fraction(0)
         context = video.codec_context
         color_facts = (
             int(context.color_primaries),

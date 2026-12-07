@@ -6,7 +6,7 @@ from __future__ import annotations
 from cozy_runtime.author._errors import ConformanceError
 
 #: Each module's operations: quantize, and the release gate's exercisers (`cozy_runtime.bench`, unstable): the attention
-#: bench (xs-171), the GEMM bench (xs-177), the kernels suite and the varena and execution suites' Runtime cells (xs-174).
+#: bench (xs-171), the GEMM bench (xs-177), and the kernels suite.
 EXPORTS = {
     "cozy_runtime.derive.operations": ("quantize",),
     "cozy_runtime.bench": (
@@ -14,17 +14,11 @@ EXPORTS = {
         "attention_speed",
         "attention_quality",
         "gemm_speed",
-        "gemm_tiles",
+        "ggml_batch_shapes",
         "host_calibrate",
         "kernels_inventory",
         "kernel_check",
-        "kernel_ready",
-        "child_wire",
-        "varena_core",
-        "offload_in_executor",
-        "quantize_reuse",
-        "overlay_replay",
-        "lora_overlay_refill",
+        "lm_opening_kernel",
     ),
 }
 

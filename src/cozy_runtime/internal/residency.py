@@ -16,6 +16,7 @@ import threading
 import time
 import warnings
 import weakref
+from collections import deque
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
@@ -36,7 +37,7 @@ from torch.utils.hooks import RemovableHandle
 from cozy_runtime import graphs
 from cozy_runtime.author import _phases, _retained
 from cozy_runtime.author._errors import CapabilityError, DoesNotFit, Fault, fault, is_capacity
-from cozy_runtime.author._model import WARNINGS, WarningRow, recovered
+from cozy_runtime.author._model import TRANSPARENT, WARNINGS, WarningRow, recovered
 from cozy_runtime.internal import cache_owners, pacing, proctree
 from cozy_runtime.internal.accel import (
     ResidencyError,
@@ -123,15 +124,11 @@ _DTYPES = {
     )
 }
 _REQUEST: ContextVar[Request | None] = ContextVar("cozy_residency_request", default=None)
+#: The bakes a merge ahead runs (`Memory.fill_each`), on its thread, where no request holds them.
+_MERGING: ContextVar[list[Bake] | None] = ContextVar("cozy_residency_merging", default=None)
 #: The shape key of the component forward running now (`execution.catch.passing`), its passes'
 #: shape where its blocks mark them (`_entered`): 0 where none runs.
 PASS_SHAPE: ContextVar[int] = ContextVar("cozy_pass_shape", default=0)
-#: TensorFS tallies working memory by the pass and site it was born in (`vt.pass_mark`); an older
-#: one has no tally, and nothing is marked.
-_ESCAPES = hasattr(vt, "pass_mark")
-#: TensorFS keeps a derive's pages on disk for later processes and reads pages ahead of their use
-#: (`varena.Pages.read_ahead`); an older one keeps them for the process and reads on demand.
-_DERIVED = hasattr(varena.Pages, "read_ahead")
 _U64 = (1 << 64) - 1
 #: Escaped bytes a run's warning names.
 _NOTED = 256 << 20
@@ -157,28 +154,13 @@ class Weights:
     bound: Mapping[str, str] | None = None
 
 
-class _SlottedSource(Protocol):
-    """`varena.Source` of a TensorFS whose derived pages persist (`_DERIVED`): `slot` names them."""
-
-    def __call__(
-        self,
-        pages: varena.Pages,
-        set: str,
-        block: int,
-        bytes: int,
-        *,
-        checkpoint: object,
-        parts: Sequence[tuple[str, int, int]],
-        page: str | None,
-        derive: Callable[[Tensor], object] | None,
-        slot: str,
-    ) -> varena.Source: ...
-
-
 class Filling(Protocol):
     """A model's fill. `identity` names what every page's fill shares (None: never kept);
     `overlay` names what a fill of one block would add to it now (a LoRA a package arms per
-    forward). A block's page serves only a use wanting the overlay it was filled with."""
+    forward). A block's page serves only a use wanting the overlay it was filled with.
+    `factors_ns`: its host time binding factors another model holds, so far (a bake's split)."""
+
+    factors_ns: int
 
     @property
     def identity(self) -> str | None: ...
@@ -293,6 +275,28 @@ def _readable(value: object) -> object:
     return value._varena_read() if isinstance(value, Placeholder) else value
 
 
+def _host(nbytes: int, *, pinned: bool) -> Tensor:
+    """`nbytes` of host memory, page-locked when `pinned` and the host can lock it."""
+    if pinned:
+        try:
+            return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        except RuntimeError:  # no lockable host memory now: pageable copies are slower, not wrong
+            pass
+    return torch.empty(nbytes, dtype=torch.uint8)
+
+
+def _bound(model: Model, site: _Site) -> Tensor:
+    """`site`'s value while its block is entered."""
+    held = site.table[site.name]
+    if isinstance(held, Placeholder):
+        raise ResidencyError(
+            f"{model.name}: {site.name} has no value: no stored tensor binds it. A buffer no "
+            "checkpoint stores keeps its constructed value only when construction computed one "
+            "(from config or a constant), not from a weightless parameter"
+        )
+    return cast(Tensor, held)  # a site is a slot that held a tensor
+
+
 def blocks_of(module: nn.Module) -> list[str]:
     return paging(module)[1]
 
@@ -331,7 +335,6 @@ def paging(module: nn.Module) -> tuple[str, list[str]]:
     return ("repeated", best) if best else ("none", [])
 
 
-#: Left free under a software cap: s8-h3 on an RTX 5090 peaked 57 MiB over 8 GiB with none.
 #: A paging unit larger than this is a warning: a quarter of an 8 GB card.
 _LARGEST_UNIT = 2 << 30
 #: A paging unit holding more than this splits (`split`), the same on every card.
@@ -507,6 +510,9 @@ class _Block:
     prefilled: varena.Use | None = None
     #: the birth site its entry replaced, back at its exit: what runs after it is not its
     born_before: int | None = None
+    #: a block that is one linear layer: refused room, it stays on the host and its forward
+    #: runs in windows of output rows copied in (`Memory._streamed`)
+    leaf: nn.Module | None = None
 
     def paged(self) -> bool:
         """Whether a page a fill wrote may still serve: bound data or a native region."""
@@ -1000,22 +1006,8 @@ class Binding:
                             f"{self.model.component}: {missing / (1 << 30):.1f} GiB of float32 "
                             "weights to bind, more than the host can give"
                         )
-                if (
-                    not replay
-                    and memory.native is not None
-                    and any(b.data is None and not b.cached() for b in self.groups)
-                ):
-                    # Nor on a card that can never hold it: filled partway, it would only evict
-                    # everything else and then wait for memory that can't make it fit (cr-286:
-                    # an 11.1 GiB decode set on an 8 GiB cap waited 300 s, run 47309).
-                    least = sum(b.least_bytes for b in self.groups)
-                    most, said = memory.most_room()
-                    if least > most:
-                        raise Exhausted(
-                            f"{self.model.component}: {_gib(least)} of weights to hold at once, "
-                            f"more than {said} could ever give it",
-                            least,
-                        )
+                if not replay and any(b.data is None and not b.cached() for b in self.groups):
+                    memory._fits(self.groups)
                 self.used = True
                 with torch.cuda.stream(stream) if memory.cuda else nullcontext():
                     if self.last is not None and stream is not None:
@@ -1219,9 +1211,9 @@ class Memory:
         self._executing: dict[Model, int] = {}
         #: the birth site last set on this device (`_born`)
         self._site = 0
-        #: (model, pass shape) whose first block this process measured (`_Probe`), and the one
-        #: measuring now
-        self._probed: set[tuple[str, int]] = set()
+        #: (model, pass shape) whose first block this process measured (`_Probe`): its working peak above
+        #: its entry (`block_need`); and the one measuring now
+        self._probed: dict[tuple[str, int], int] = {}
         self._probe: _Probe | None = None
         if self.cuda:
             try:
@@ -1329,16 +1321,33 @@ class Memory:
                     owners.remove(model)
                 model.working_phase_keys.remove(key)
 
-    def most_room(self) -> tuple[int, str]:
-        """The most weight bytes this process could ever hold on its card at once, with every
-        other byte of the card or its cap given back, less its own live working memory; and
-        that in words."""
-        index = self.device.index or 0
-        total = int(torch.cuda.get_device_properties(index).total_memory)
-        card = total if self.budget_bytes is None else min(self.budget_bytes, total)
-        live = int(vt.room(index)["working_live"])
-        said = f"GPU {index}'s {_gib(card)}{' cap' if card < total else ''} less {_gib(live)} live"
-        return max(card - live, 0), said
+    def _fits(self, groups: list[_Block]) -> None:
+        """`groups` held at once, refused by varena before any of them fills when the card or its
+        cap could never hold them (`Device.fits`): filled partway, they would only evict everything
+        else and then wait for room that can't come (cr-286: an 11.1 GiB decode set on an 8 GiB
+        cap waited 300 s, run 47309). A block with no Region yet counts its bytes."""
+        if self.native is None:
+            return
+        regions: list[varena.Region] = []
+        more = 0
+        for block in groups:
+            for region, size in (
+                (block.region, block.storage_bytes if block.raw_needed() else 0),
+                (block.final_region, block.final_bytes),
+            ):
+                if size and region is None:
+                    more += size
+                elif size and region is not None:
+                    regions.append(region)
+        try:
+            self.native.fits(regions, more)
+        except Exhausted as refused:
+            raise Exhausted(
+                f"{groups[0].model.component}: {_gib(refused.requested_bytes)} of weights to hold "
+                f"at once, more than GPU {self.device.index or 0} could ever give it beside its "
+                "live working memory and other weights in use",
+                refused.requested_bytes,
+            ) from refused
 
     def _free(self) -> int:
         """Free bytes where no native owner answers (MPS, CPU). A CPU's is what the host can still
@@ -1864,6 +1873,40 @@ class Memory:
         allocated, reserved = self._figures()
         return max(before_allocated - allocated, before_reserved - reserved, 0)
 
+    def fill_each(self, model: Model) -> dict[str, object]:
+        """Each of `model`'s blocks filled once and let go, under the fill this thread asks: a LoRA
+        merged ahead of its request (`weights.Backend.merge_ahead`, cl-1318). A block bakes on the
+        GPU as a request's would, its page stays the host tier's and goes to disk behind it
+        (`Pages`), and its Region is the core's to keep or evict for the next. Outside any request,
+        and never beside one: the executor's `map` runs alone. What it filled, and in what time:
+        in all, and the bakes' on the host clock and on the GPU's."""
+        bakes: list[Bake] = []
+        token = _MERGING.set(bakes)
+        began, blocks, nbytes = time.perf_counter_ns(), 0, 0
+        model._claim()
+        try:
+            self._declare(model)
+            for block in model.groups():
+                if not block.storage_bytes or block.final_only():
+                    continue
+                self._enter(block)
+                self._exit(block)
+                blocks, nbytes = blocks + 1, nbytes + block.storage_bytes
+        finally:
+            model._release()
+            _MERGING.reset(token)
+        if self.cuda:
+            self._cuda_stream().synchronize()
+        return {
+            "blocks": blocks,
+            "bytes": nbytes,
+            "baked": len(bakes),
+            "ns": time.perf_counter_ns() - began,
+            "bake_host_ns": sum(bake.host_ns for bake in bakes),
+            "bake_device_ns": sum(bake.device_ns() or 0 for bake in bakes),
+            "bake_factors_ns": sum(bake.factors_ns for bake in bakes),
+        }
+
     def release_host(self) -> None:
         """A controller's `ram` level: this executor's host tier goes too. Its pages are pinned, so
         no other process can reclaim them, and the call the machine offloads this executor for
@@ -1892,9 +1935,8 @@ class Memory:
         """Where a call keeps `nbytes` of cross-step state, decided once before its loop: varena
         regions. They stay on the card where half the room nothing live holds takes them, with
         none of it spilled; else each is spilled to a pinned host page behind compute and evicted
-        like a weight, and varena keeps trying to fit them as it does any memory. A TensorFS
-        without retained regions holds the tensors as they are."""
-        if self.native is None or not (hasattr(varena, "Retained") and hasattr(vt, "room")):
+        like a weight, and varena keeps trying to fit them as it does any memory."""
+        if self.native is None:
             return Retained(None)
         room = vt.room(self.device.index or 0)
         card = room["capacity"] - room["working_live"] - room["pinned"]
@@ -1970,21 +2012,9 @@ class Memory:
         derive, slot = None, None
         if model.fill is not None:
             derive = functools.partial(_derive, owner, "region", _bake)
-            if _DERIVED and page is not None:
+            if page is not None:
                 slot = _slot(block, identity, overlay)
-        if slot is None:
-            return varena.Source(
-                self._tier(),
-                model.name,
-                block.index,
-                block.storage_bytes,
-                checkpoint=model.source.ck,
-                parts=parts,
-                page=page,
-                derive=derive,
-            )
-        # A newer TensorFS's (`_DERIVED`), which the pinned stubs do not know yet.
-        return cast(_SlottedSource, varena.Source)(
+        return varena.Source(
             self._tier(),
             model.name,
             block.index,
@@ -2016,9 +2046,8 @@ class Memory:
         time read each alone, serialized (Qwen3.6's 10,541 expert blocks: 37.6 GB at ~1.3 GB/s).
         Each one's Use waits on its block (`_use`). A model whose fill bakes (LoRAs) fills block by
         block: its bake runs on the thread that binds it."""
-        together = getattr(varena, "fill", None)  # a newer TensorFS's
         request = _REQUEST.get()
-        if together is None or not self.cuda or (request is not None and request.idle):
+        if not self.cuda or (request is not None and request.idle):
             return
         wanted = [
             block
@@ -2049,7 +2078,7 @@ class Memory:
             sum(block.nbytes for block in wanted),
             functools.partial(self._unread, model),
         ):
-            uses = together(regions, sources, self._cuda_stream().cuda_stream)
+            uses = varena.fill(regions, sources, self._cuda_stream().cuda_stream)
         for block, use in zip(wanted, uses, strict=True):
             block.prefilled = use
 
@@ -2214,7 +2243,7 @@ class Memory:
         overlay armed inside its forward moved its blocks. A page a derive made in an earlier
         process is read from disk, made again by no one."""
         request = _REQUEST.get()
-        if not _DERIVED or self.pages is None or request is None or request.idle:
+        if self.pages is None or request is None or request.idle:
             return
         request.entered |= names
         active = [m for m in self.models.values() if m.name in names and not m.closed]
@@ -2233,10 +2262,7 @@ class Memory:
         self._coming = {m.name for m in later}
         reading = (active if current else []) + later
         self._staging = [source for model in reading for source in self._staged(model)]
-        # A newer TensorFS's (`_DERIVED`), which the pinned stubs do not know yet.
-        tier = self._tier()
-        read: Callable[[list[varena.Source]], None] = getattr(tier, "read_ahead")  # noqa: B009
-        read(self._staging)
+        self._tier().read_ahead(self._staging)
 
     def _staged(self, model: Model) -> list[varena.Source]:
         """`model`'s raw pages' Sources in block order, under the fill identity its next use wants:
@@ -2357,6 +2383,20 @@ class Memory:
                 request.read(block, read_ns, read_bytes, bake=bake)
         return data
 
+    def _placed_after_reads(self, block: _Block, overlay: Hashable) -> bool:
+        """`block` placed after the commons bound only for reads outside their forwards, of
+        components not running, went (`_let_go_reads`): False when none was bound, or it still
+        has no room. LTX-2.5's denoise held its VAE's, connectors' and audio VAE's beside its
+        transformer's first block, 1.3 GiB of a 6 GiB cap (var-030 §12)."""
+        if not self._let_go_reads():
+            return False
+        try:
+            self._ensure(block, True, overlay)
+        except Exhausted:
+            return False
+        block.gathered = None
+        return True
+
     def _placed_after_shed(self, block: _Block, overlay: Hashable) -> bool:
         """`block` placed after what holds weights only for speed let them go (`sheds`): False
         when nothing did, or it still has no room. A refused block beside them is the refusal
@@ -2372,17 +2412,20 @@ class Memory:
         block.gathered = None
         return True
 
+    @torch.inference_mode(False)
     def _gather(self, block: _Block, overlay: Hashable) -> None:
         """An embedding table that does not fit the room stays on the host: its forward looks up
         there and moves only the rows it read (`_gathering`), so a room below the table never
         fails the call (Qwen-Image's 1.2 GB text-encoder table beside a 5 GB game on 8 GB). The
         copy is the host tier's page when it keeps one, else read once and held while the table
-        gathers; each entry tries the device first."""
+        gathers; each entry tries the device first. A linear layer refused so (`_Block.leaf`)
+        stays there the same way, in pinned memory; its windows' rows are copied in
+        (`_streamed`)."""
         self._retire_phase_plan("host_gathered_representation", model=block.model)
         if block.gathered is None or block.gathered[0] != overlay:
             block.gathered = None
             model = block.model
-            raw = torch.empty(block.storage_bytes, dtype=torch.uint8)
+            raw = _host(block.storage_bytes, pinned=not block.table)
             began = time.perf_counter_ns()
             self._source(block, final=False).read_host(raw.numpy(), stored=model.fill is not None)
             if (request := _REQUEST.get()) is not None:
@@ -2406,8 +2449,70 @@ class Memory:
             block.gathered = overlay, data, finals
         with self.lock:
             block.data, block.final_data, block.ready = block.gathered[1], block.gathered[2], None
-        if (request := _REQUEST.get()) is not None:
+        if (request := _REQUEST.get()) is not None and block.table:
             request.gathered += 1
+
+    def _streams(self, block: _Block) -> bool:
+        """Whether `block`, refused room, can run from the host: one linear layer whose output
+        rows compute alone (`rows.streamed`), outside a capture and a graph's binding (whose
+        refusal tells it to run eagerly)."""
+        if block.leaf is None or not self.cuda or self.capturing() or block.retained:
+            return False
+        from cozy_runtime.accel import rows
+
+        return rows.streamed(block.leaf, rows._slice, rows._same) is not None
+
+    def _streamed(self, block: _Block, x: Tensor) -> Tensor:
+        """`block`'s layer over `x` from its host copy (`_gather`): in windows of its output rows,
+        each window's rows copied in on this stream and computed as `rows` computes them, the
+        windows as many as the card's room takes (`catch.cut`, which goes finer on a refusal).
+        One window is the whole layer's own call. Each byte crosses the bus once a forward."""
+        from cozy_runtime.accel import rows
+        from cozy_runtime.internal.execution import catch, sizing
+
+        leaf = cast(nn.Module, block.leaf)
+        if torch.cuda.is_current_stream_capturing():
+            raise Exhausted(f"{block.model.component}/{block.path} is on the host: no capture")
+        device = self.device
+
+        def take(tensor: Tensor, start: int, stop: int) -> Tensor:
+            return tensor[start:stop].to(device, non_blocking=True)
+
+        def whole(tensor: Tensor) -> Tensor:
+            return tensor.to(device, non_blocking=True)
+
+        compute = rows.streamed(leaf, take, whole)
+        if compute is None:  # its hooks changed since its entry
+            raise Exhausted(f"{block.model.component}/{block.path} has no room and does not cut")
+        width = cast(int, leaf.out_features)
+        tile = rows.tile(leaf)
+        units = -(-width // tile)
+        per_row = block.storage_bytes // width
+        tokens = x.numel() // max(x.shape[-1], 1)
+        out_bytes = tokens * width * x.element_size()
+
+        def need(level: int) -> tuple[int, ...]:
+            n = min(width, sizing.pieces(units, level) * tile)
+            return out_bytes, n * per_row, out_bytes * n // width
+
+        def run(level: int) -> Tensor:
+            n = min(width, sizing.pieces(units, level) * tile)
+            if n >= width:
+                return compute(x, 0, width)
+            out: Tensor | None = None
+            for start in range(0, width, n):
+                stop = min(width, start + n)
+                found = compute(x, start, stop)
+                if out is None:
+                    out = found.new_empty((*found.shape[:-1], width))
+                out[..., start:stop].copy_(found)
+                del found
+            return cast(Tensor, out)
+
+        if (request := _REQUEST.get()) is not None:
+            request.streamed += 1
+        name = f"{block.model.component}.{block.path}:rows"
+        return catch.cut(name, sizing.levels(units), need, run)
 
     def _read_into(
         self, tensors: tensorfs.Tensors, key: str, raw: Tensor, role: str | None
@@ -2469,8 +2574,11 @@ class Memory:
                 except Exhausted:  # varena refused its region before its forward ran
                     if not (reclaim and self.cuda and not capturing):
                         raise
-                    if not self._placed_after_shed(block, overlay):
-                        if not block.table:
+                    if not (
+                        self._placed_after_reads(block, overlay)
+                        or self._placed_after_shed(block, overlay)
+                    ):
+                        if not (block.table or self._streams(block)):
                             raise
                         gathered = block.gathered is not None and block.gathered[0] == overlay
                         with nullcontext() if gathered else self._read_told(block):
@@ -2503,6 +2611,11 @@ class Memory:
             self._exit(block)
             raise
 
+    def block_need(self, shape: int) -> int:
+        """The largest working peak above its entry this process measured for a model's first block at pass shape
+        `shape` (`_end_probe`), 0 where none was: what a block of a stack at that shape needs beside what is live."""
+        return max((need for (_, at), need in self._probed.items() if at == shape), default=0)
+
     def _start_probe(self, block: _Block, capturing: bool) -> None:
         """Measure `block` if it is its model's first at this pass shape in this process: the
         working peak resets here, and `_end_probe` reads it beside varena's room (cr-305)."""
@@ -2533,13 +2646,14 @@ class Memory:
 
     def _end_probe(self, probe: _Probe) -> None:
         self._probe = None
-        self._probed.add(probe.key)
+        self._probed[probe.key] = 0
         device = self.device.index or 0
         request = _REQUEST.get()
         if request is None:
             return
         stats, room = vt.stats(device), vt.room(device)
         peak, allocated = int(stats["allocated_peak"]), int(stats["allocated_bytes"])
+        self._probed[probe.key] = peak - probe.allocated
         request.first_blocks.append(
             {
                 "block": f"{probe.block.model.component}/{probe.block.path}",
@@ -2595,6 +2709,14 @@ class Memory:
         try:
             if not getattr(model.local, "depth", 0):
                 self._declare(model)
+            elif block is model.common and self._scoped(model) and not self.capturing():
+                # Read outside its forwards in a call that declared it (an overlay's factors,
+                # a VAE's latent statistics): bound until the next outermost forward begins, the
+                # scope ends or a refused block takes it back (`_let_go_reads`), so an overlay
+                # read in every layer binds once a forward, never once an op (cr-207).
+                self._enter(block)
+                model.local.held = True
+                return _bound(model, site)
             if (
                 raw_view is not None
                 and model.fill is None
@@ -2624,31 +2746,55 @@ class Memory:
                         return nn.Parameter(value, requires_grad=False) if site.parameter else value
             self._enter(block)
             try:
-                held = site.table[site.name]
-                if isinstance(held, Placeholder):
-                    raise ResidencyError(
-                        f"{model.name}: {site.name} has no value: no stored tensor binds it. A "
-                        "buffer no checkpoint stores keeps its constructed value only when "
-                        "construction computed one (from config or a constant), not from a "
-                        "weightless parameter"
-                    )
-                return cast(Tensor, held)  # a site is a slot that held a tensor
+                return _bound(model, site)
             finally:
                 self._exit(block)
         finally:
             model._release()
 
+    def _scoped(self, model: Model) -> bool:
+        """Whether `model`'s common block waits for its own use on this thread: varena pages it, a
+        call's scope declared it and none of its forwards runs, so nothing holds it yet."""
+        return (
+            self.native is not None
+            and getattr(model.local, "depth", 0) > 0
+            and not getattr(model.local, "running", 0)
+            and not getattr(model.local, "held", False)
+        )
+
+    def _let_go_reads(self) -> bool:
+        """The common blocks this thread's scopes bound for reads outside their forwards, given
+        back where their component is not running: a refused block comes before a read's speed.
+        A later read binds them again. Whether any went."""
+        went = False
+        for model in list(self.models.values()):
+            local = model.local
+            if getattr(local, "held", False) and not getattr(local, "running", 0):
+                local.held = False
+                if model.common is not None:
+                    self._exit(model.common)
+                    went = True
+        return went
+
     def _open(self, model: Model, key: str, *, executing: bool = False) -> None:
+        """A scope of `model` (a call that declared it) or one of its forwards begins. Under varena
+        its common block is held while it runs, not while a scope only names it: LTX-2.5's
+        denoise held four components' commons through the connectors, whose 1.44 GiB projection
+        then had no room at a 6 GiB cap (var-030 §12). A read outside its forwards binds it then
+        (`_read`). Elsewhere (CPU, MPS) the scope holds it, as their bytes are not paged."""
         model._claim()
         depth = getattr(model.local, "depth", 0)
+        running = getattr(model.local, "running", 0)
         model.local.depth = depth + 1
         request = _REQUEST.get()
         outer_forward = False
         if executing:
+            model.local.running = running + 1
             with self.lock:
                 outer_forward = self._forward_depth == 0
                 self._forward_depth += 1
                 self._executing[model] = self._executing.get(model, 0) + 1
+        held = (executing and not running) if self.native is not None else not depth
         try:
             if not depth:
                 self._declare(model)
@@ -2657,17 +2803,21 @@ class Memory:
                     request.forwards.add(model)
                     self._pass(model, request, hash(key) & _U64 or 1)
             if outer_forward:
+                if self.native is not None and not self.capturing():
+                    # What reads bound for the last forward's sake stays bound no longer: the
+                    # VAE statistics a refine read held 832 MiB through its whole loop.
+                    self._let_go_reads()
                 self._activate_phase(model)
-            if depth:
-                return
-            model.local.request = request
-            if request is not None:
-                request.current.add(model.name)
-            if model.common is not None:
+            if not depth:
+                model.local.request = request
+                if request is not None:
+                    request.current.add(model.name)
+            if held and model.common is not None:
                 self._enter(model.common)
         except BaseException:
             model.local.depth = depth
             if executing:
+                model.local.running = running
                 with self.lock:
                     self._forward_depth -= 1
                     self._leave(model)
@@ -2679,17 +2829,27 @@ class Memory:
     def _close(self, model: Model, *, executing: bool = False) -> None:
         try:
             model.local.depth -= 1
-            if model.local.depth == 0:
-                if model.escape_site:
-                    self._born(0)
-                try:
-                    if model.common is not None:
-                        self._exit(model.common)
-                finally:
-                    request = getattr(model.local, "request", None)
-                    if request is not None:
-                        request.current.discard(model.name)
-                        request.sample()
+            if executing:
+                model.local.running -= 1
+            depth, running = model.local.depth, getattr(model.local, "running", 0)
+            try:
+                held = (executing and not running) if self.native is not None else not depth
+                if held and model.common is not None:
+                    self._exit(model.common)
+            finally:
+                if not depth:
+                    if model.escape_site:
+                        self._born(0)
+                    try:
+                        if getattr(model.local, "held", False):
+                            model.local.held = False
+                            if model.common is not None:
+                                self._exit(model.common)
+                    finally:
+                        request = getattr(model.local, "request", None)
+                        if request is not None:
+                            request.current.discard(model.name)
+                            request.sample()
         finally:
             if executing:
                 with self.lock:
@@ -2743,9 +2903,18 @@ class Memory:
         if request.idle or self.capturing():
             return
         if model.escape_floor is None:
+            # A block the card need not hold whole sets no floor: an embedding table gathers its
+            # rows on the host (`_gather`), and one linear layer streams its rows (`_streamed`).
+            # Counted, Qwen3.8-27B's 2.37 GiB bf16 table and head refused every decode pass at a
+            # 6 GiB cap ("needs 5.4 GiB ... 2.6 GiB of weights", cr-344).
             common = model.common.allocation_bytes if model.common is not None else 0
             model.escape_floor = common + max(
-                (block.allocation_bytes for block in model.blocks.values()), default=0
+                (
+                    b.allocation_bytes
+                    for b in model.blocks.values()
+                    if not (b.table or b.leaf is not None)
+                ),
+                default=0,
             )
         floor = model.escape_floor
         if any(b.retained for b in model.groups()):
@@ -2753,7 +2922,11 @@ class Memory:
             # (a decode keeping what fits, `keep`); an embedding table gathers on the host.
             shared = model.common
             floor = (shared.allocation_bytes if shared and not shared.retained else 0) + max(
-                (b.allocation_bytes for b in model.blocks.values() if not (b.retained or b.table)),
+                (
+                    b.allocation_bytes
+                    for b in model.blocks.values()
+                    if not (b.retained or b.table or b.leaf is not None)
+                ),
                 default=0,
             )
         device = self.device.index or 0
@@ -2769,7 +2942,11 @@ class Memory:
         plan: Sequence[object] = (),
         *,
         idle: bool = False,
+        work: str | None = None,
     ) -> Iterator[Request]:
+        """`work` names the call's function: its first run in this process keeps room on the card
+        for the libraries it loads (var-040); a completed one (`Request.completed`) teaches what
+        it grew."""
         request = Request(self, id, idle)
         request.plan(plan)
         with self.lock:
@@ -2784,7 +2961,7 @@ class Memory:
         # An idle period's work is no request to the core: what it records is a guess, taken from
         # free room only (pool_reserve), and peers order it among the idle.
         if self.cuda and not idle:
-            varena.request_boundary(self.device.index or 0, begin=True)
+            varena.request_boundary(self.device.index or 0, begin=True, work=work or None)
         try:
             yield request
         finally:
@@ -2797,7 +2974,7 @@ class Memory:
                     request.record_fills()
                     self.pages.request_ended()  # the pages it refilled are their worth
                     self._staging, self._coming = [], set()
-                if _ESCAPES and self.cuda and not idle and torch.cuda.is_initialized():
+                if self.cuda and not idle and torch.cuda.is_initialized():
                     # or a capacity failure raised through here, never a package's own error
                     raised = sys.exc_info()[1]
                     failed = request.failed or (raised is not None and is_capacity(raised))
@@ -2817,7 +2994,16 @@ class Memory:
                 finally:
                     _REQUEST.reset(token)
                     if self.cuda and not idle:
-                        varena.request_boundary(self.device.index or 0, begin=False)
+                        varena.request_boundary(
+                            self.device.index or 0,
+                            begin=False,
+                            work=work or None,
+                            completed=request.completed,
+                        )
+                        if request.ended is not None and self.native is not None:
+                            # Read again once ended, as varena measures there what this process
+                            # holds outside its books: the run record's `out_of_books_bytes` (var-024).
+                            request.ended["weight_residency"] = self.native.stats()
 
     def stats(self) -> RequestStats | None:
         return self.last
@@ -2884,6 +3070,8 @@ class BakeTotals(TypedDict):
     blocks: int
     host_ns: int
     device_ns: int
+    #: of `host_ns`, binding the factors another model holds (an overlay's, read from its store)
+    factors_ns: int
 
 
 class FinalBindings(TypedDict):
@@ -2919,8 +3107,11 @@ class RequestStats(TypedDict):
     first_blocks: list[FirstBlock]
     regrown: int
     swallowed_ooms: int
+    #: refusals a cheaper step answered, by the package scope they came in (`contract._Scopes`)
+    answered: dict[str, int]
     retained_bytes: int
     gathered: int
+    streamed: int
     host: None
     allocated: NotRequired[int]
     reserved: NotRequired[int]
@@ -2983,14 +3174,41 @@ class SplitRefusal(TypedDict):
     pure: bool
 
 
+class SplitProbe(TypedDict):
+    """A function's first call of a shape, proved row-local or not (`cuts._probe`): what it is, the
+    verdict, and what the probe cost on the call's path."""
+
+    function: str
+    local: bool
+    ms: float
+    bytes: int
+
+
+class SplitTime(TypedDict):
+    """A level's calls, summed: `device_ms` between two events on the call's stream (the GPU's
+    span, idle time inside it included, and the sites inside its windows), `host_ms` on the
+    calling thread."""
+
+    device_ms: float
+    host_ms: float
+
+
 class SplitRecord(TypedDict):
     """One split site's calls this request, for the run record: calls per level, each level's last
-    choice, and the level whose allocation was refused last, if one was."""
+    choice and time, the level whose allocation was refused last, if one was, and its probe, if
+    one ran. Its reader: what a capped run's windows cost each site against the same request
+    uncapped (var-030)."""
 
     site: str
     levels: dict[str, int]
     chosen: dict[str, SplitChoice]
+    time: NotRequired[dict[str, SplitTime]]
     refused: NotRequired[SplitRefusal]
+    probe: NotRequired[SplitProbe]
+
+
+#: A split call's span: its key, level, start and stop events, and host nanoseconds.
+type SplitSpan = tuple[str, str, torch.cuda.Event, torch.cuda.Event, int]
 
 
 class TorchStats(TypedDict):
@@ -3043,8 +3261,10 @@ class Retained:
             views.append((end, tensor.nbytes, tensor.dtype, tensor.shape))
             end = (end + tensor.nbytes + 255) // 256 * 256
         region = varena.Retained(memory._device_native(), memory._tier(), end)
+        # None (a newer TensorFS's): the card had no room, so it went to its host copy and its
+        # first use fills it from there.
         written = region.write(memory._cuda_stream().cuda_stream, parts, spill=self.spill)
-        ptr = written.tensor.data_ptr()
+        ptr = int(getattr(region, "ptr", 0)) if written is None else written.tensor.data_ptr()
         del dense, written
         kept = _Kept(memory, region, views, ptr, end)
         KEPT.add(kept)
@@ -3135,6 +3355,8 @@ class Bake:
     start: torch.cuda.Event | None = None
     host_ns: int = 0
     stop: torch.cuda.Event | None = None
+    #: of `host_ns`, binding factors another model holds (`Filling.factors_ns`)
+    factors_ns: int = 0
 
     @classmethod
     def begin(cls, stream: torch.cuda.Stream | None) -> Bake:
@@ -3170,6 +3392,8 @@ class Request:
         self.working_phases: list[WorkingPhase] = []
         self.working_phase_keys: set[str] = set()
         self.working_splits: dict[str, SplitRecord] = {}
+        #: split calls whose events `stats` has not read yet (`execution.catch.timed`)
+        self.split_spans: deque[SplitSpan] = deque()
         #: each loop's record of what its passes left live outside any owner (`vt.escapes_take`);
         #: the models whose forwards mark their passes, and of the others, the blocks each entered
         #: this pass, in order
@@ -3182,6 +3406,8 @@ class Request:
         self.read_blocks: set[int] = set()
         #: the attempt failed (its executor says): a refused allocation in its last pass is learned
         self.failed = False
+        #: the attempt succeeded (its executor says): what its function grew is learned (var-040)
+        self.completed = False
         #: refusals the Runtime answered by running again another way (a pure op's finer split, an LM
         #: token decoded eagerly for a capture its pool couldn't hold): zero in a normal run
         self.retries = 0
@@ -3196,6 +3422,8 @@ class Request:
         self.first_blocks: list[FirstBlock] = []
         #: refusals a package scope returned past (`contract._Scopes`): zero in a conforming run
         self.swallowed_ooms = 0
+        #: refusals a cheaper step answered, by the package scope they came in (`contract._Scopes`)
+        self.answered: dict[str, int] = {}
         #: cross-step state its loops declared (`author.retained`)
         self.retained_bytes = 0
         #: Working allocation peak over the whole request, kept across cut-site resets. Weights
@@ -3211,6 +3439,8 @@ class Request:
         self.final_fills = self.final_hits = 0
         #: table lookups served on the host (`Memory._gather`)
         self.gathered = 0
+        #: forwards of a layer refused room, run from its host copy in windows (`Memory._streamed`)
+        self.streamed = 0
         self.prefetch_completed = 0
         self.ahead = _ahead(memory)
         self.allocator = _allocator(memory)
@@ -3305,19 +3535,35 @@ class Request:
     def _bakes(self) -> BakeTotals:
         """The bakes this request ran after a store read: each one's host and device time onto
         its trace entry, and their sums."""
-        host = device = 0
+        host = device = factors = 0
         for entry, bake in self.bakes:
             on_device = bake.device_ns()
             entry["bake_ns"], entry["bake_device_ns"] = bake.host_ns, on_device
             host += bake.host_ns
             device += on_device or 0
-        return {"blocks": len(self.bakes), "host_ns": host, "device_ns": device}
+            factors += bake.factors_ns
+        blocks = len(self.bakes)
+        return {"blocks": blocks, "host_ns": host, "device_ns": device, "factors_ns": factors}
+
+    def split_times(self) -> None:
+        """Finished split calls' spans into their sites' `time`, oldest first, up to the first the
+        GPU has not passed: it never waits on the GPU, and only calls in flight stay held."""
+        spans = self.split_spans
+        while spans and spans[0][3].query():
+            key, level, start, stop, host_ns = spans.popleft()
+            record = self.working_splits.get(key)
+            if record is not None:
+                times = record.setdefault("time", {})
+                spent = times.setdefault(level, {"device_ms": 0.0, "host_ms": 0.0})
+                spent["device_ms"] += float(start.elapsed_time(stop))
+                spent["host_ms"] += host_ns / 1e6
 
     def stats(self) -> RequestStats:
         if self.ended is not None:
             return self.ended
         trace = self.trace
         self.sample()
+        self.split_times()
         allocated, reserved = self.memory._figures()
         out: RequestStats = {
             "request": self.id,
@@ -3345,8 +3591,10 @@ class Request:
             "first_blocks": list(self.first_blocks),
             "regrown": self.regrown,
             "swallowed_ooms": self.swallowed_ooms,
+            "answered": dict(self.answered),
             "retained_bytes": self.retained_bytes,
             "gathered": self.gathered,
+            "streamed": self.streamed,
             "host": None,
         }
         if self.memory.cuda and torch.cuda.is_initialized():
@@ -3397,12 +3645,16 @@ def _allocator(memory: Memory) -> dict[str, int]:
     """Cumulative native working-allocator counters; live/backing gauges are separate."""
     if not memory.cuda or memory.native is None:
         return {}
-    stats = vt.stats(memory.device.index or 0)
+    stats = cast("Mapping[str, int]", vt.stats(memory.device.index or 0))
     return {
-        key: int(stats[key])
+        key: int(stats.get(key, 0))  # a TensorFS before the last resort has none of its counters
         for key in (
             "allocations", "frees", "ooms", "driver_memory_calls",
             "event_queries", "event_records", "event_waits", "context_joins",
+            # refusals a cheaper step answered, and varena's last resort: host segments pinned,
+            # allocations served there and their bytes, and those host memory refused too
+            "answered_ooms", "host_working_allocs", "host_working_served",
+            "host_working_served_bytes", "host_working_refusals",
         )
     }
 
@@ -3504,10 +3756,13 @@ def _bake(block: _Block, view: Tensor) -> bool:
     """A block's stored bytes through its model's fill: whether they changed."""
     memory, model = block.model.memory, block.model
     assert model.fill is not None
-    baking = Bake.begin(memory.stream())
+    baking, factors = Bake.begin(memory.stream()), model.fill.factors_ns
     changed = model.fill(block.path, _data(block, view))
+    baking.factors_ns = model.fill.factors_ns - factors
     if changed and (request := _REQUEST.get()) is not None:
         request.bakes.append(({}, baking.end(memory.stream())))
+    elif changed and (merging := _MERGING.get()) is not None:
+        merging.append(baking.end(memory.stream()))
     return changed
 
 
@@ -3742,7 +3997,12 @@ def _widened(
     )
 
 
+@torch.inference_mode(False)
 def _assign(block: _Block) -> list[tuple[_Site, Tensor]]:
+    """`block`'s values for its sites, made outside inference mode whatever its caller's (a
+    forward's hook, a read in a package's `inference_mode`): a CPU's widened copy made inside it
+    was an inference tensor, and its Parameter failed `Cannot set version_counter for inference
+    tensor` once a CPU model's blocks entered per forward (CPU e2e 44407890827)."""
     model = block.model
     if block.data is None:
         raise ResidencyError("weight assignment before a complete fill")
@@ -3839,7 +4099,7 @@ def uncached(module: nn.Module) -> None:
 
 def _hooks(model: Model) -> None:
     memory = model.memory
-    tally = _ESCAPES and memory.cuda
+    tally = memory.cuda
     if tally:
         model.escape_site = vt.site_id(model.component)
     for entry, sub in (("", model.module), *model.module.named_children()):
@@ -3881,6 +4141,31 @@ def _hooks(model: Model) -> None:
         model.handles.extend(_paired(sub, entered, exited, model))
         if block.table:
             model.handles.extend(_gathering(sub, memory))
+        elif memory.cuda and _linear(sub):
+            block.leaf = sub
+            _streaming(sub, block, memory)
+
+
+def _linear(module: nn.Module) -> bool:
+    """A layer with no children whose kind may compute by output rows (`rows.streamed`)."""
+    if next(module.children(), None) is not None:
+        return False
+    return type(module) is nn.Linear or getattr(module, "provider", None) is not None
+
+
+def _streaming(module: nn.Module, block: _Block, memory: Memory) -> None:
+    """`module`'s forward, from its host copy while it has no room on the card (`_streamed`)."""
+    previous = vars(module).get("forward") or (
+        lambda *args, **kwargs: type(module).forward(module, *args, **kwargs)
+    )
+
+    def forward(x: Tensor, *args: object, **kwargs: object) -> object:
+        if block.gathered is None or args or kwargs or not isinstance(x, Tensor):
+            return previous(x, *args, **kwargs)
+        return memory._streamed(block, x)
+
+    vars(forward)[TRANSPARENT] = True
+    module.forward = forward
 
 
 def _gathering(module: nn.Module, memory: Memory) -> list[RemovableHandle]:
@@ -3924,6 +4209,8 @@ def _paired(
     leave: Callable[[], None],
     owner: Model,
 ) -> list[RemovableHandle]:
+    from cozy_runtime.accel import rows
+
     owed = threading.local()
 
     def pre(_: nn.Module, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
@@ -3934,6 +4221,9 @@ def _paired(
         if getattr(owed, "count", 0):
             owed.count -= 1
             leave()
+
+    # The block's entry, not its arithmetic: a layer's row cut looks past them (`rows.streamed`).
+    vars(pre)[rows.OWN] = vars(post)[rows.OWN] = True
 
     return [
         module.register_forward_pre_hook(pre, with_kwargs=True),

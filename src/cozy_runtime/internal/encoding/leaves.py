@@ -30,6 +30,7 @@ from cozy_runtime.accel.kernels import (
     INT8_CONVROT,
     ROWWISE_FP8,
     PreQuantized,
+    made,
     read,
     readable,
     shared_operand,
@@ -37,12 +38,14 @@ from cozy_runtime.accel.kernels import (
 from cozy_runtime.author._context import device as placed_device
 from cozy_runtime.internal import (
     fp8_linear,
+    ggml_linear,
     int8_linear,
     nvfp4_linear,
     prebuilt,
     svdq_linear,
     w4a8_linear,
 )
+from cozy_runtime.internal.encoding import ggml_types
 from cozy_runtime.internal.encoding.formats import (
     CONVROT_GROUP,
     E4M3_MAX,
@@ -65,11 +68,15 @@ from cozy_runtime.internal.encoding.formats import (
     to_blocked,
 )
 
+if TYPE_CHECKING:
+    from cozy_runtime.accel.fusion import _conv8
+
 NVFP4 = "cozy.nvfp4.native-leaf/1"
 CONV8 = "cozy.int8-convrot.conv-leaf/1"
 MXFP8 = "cozy.mxfp8.native-leaf/2"
 W4A8 = "cozy.w4a8-convrot256.native-leaf/1"
 SVDQ = "cozy.svdq-nvfp4.native-leaf/1"
+GGML = "cozy.ggml.native-leaf/1"
 
 
 class _Serving(Protocol):
@@ -192,6 +199,7 @@ FORMATS = {
     MXFP8: "mxfp8",
     W4A8: "w4a8",
     SVDQ: "svdq-nvfp4",
+    GGML: "ggml",
 }
 _MODULES: dict[str, _Serving] = {
     CONV8: _Conv8,
@@ -201,6 +209,7 @@ _MODULES: dict[str, _Serving] = {
     MXFP8: _ScaledMm,
     W4A8: w4a8_linear,
     SVDQ: svdq_linear,
+    GGML: ggml_linear,
 }
 #: The activation operand each native leaf takes, by provider: a w4a8 leaf takes int8.convrot's,
 #: so it shares one quantization and a producer's prologue with the int8 leaves of its input.
@@ -386,25 +395,34 @@ def _native_leaf_class(torch: ModuleType) -> _LeafClass:
                 if torch.is_autocast_enabled(x.payload.device.type):
                     out_dtype = torch.get_autocast_dtype(x.payload.device.type)
                 return ops.gemm(torch, x, data, scale, bias, out_dtype, out)
-            cast = x
-            if torch.is_autocast_enabled(x.device.type):
-                # As the replaced `nn.Linear` does: from and to the autocast dtype.
+            autocast = torch.is_autocast_enabled(x.device.type)
+            if autocast:
+                # As the replaced `nn.Linear` does: from and to the autocast dtype, cast where the rows are
+                # read (a band's in a cut), never as a whole copy held through the GEMM.
                 out_dtype = torch.get_autocast_dtype(x.device.type)
-                cast = x.to(out_dtype)
+
+            def cast(t: Tensor) -> Tensor:
+                return t.to(out_dtype) if autocast else t
+
             few = ops is int8_linear and x.numel() <= int8_linear.GEMV_ROWS * x.shape[-1]
             if prequantized is None and few:
                 # A decode step's row or few: the op's one GEMV launch, which no shared operand
                 # serves (`int8_linear.quantize` declines so few rows).
-                return int8_linear.landed(ops.linear(torch, cast, data, scale, bias, out_dtype), out)
-            if prequantized is None or prequantized.provider != self.provider:
-                capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
-                sibling = None if capturing else self
-                prequantized = shared_operand(
-                    x, self.provider, lambda: ops.quantize(torch, cast), sibling
-                )
-            if prequantized is not None:
+                return int8_linear.landed(ops.linear(torch, cast(x), data, scale, bias, out_dtype), out)
+            if prequantized is not None and prequantized.provider == self.provider:
                 return ops.gemm(torch, prequantized, data, scale, bias, out_dtype, out)
-            return int8_linear.landed(ops.linear(torch, cast, data, scale, bias, out_dtype), out)
+            capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+            sibling = None if capturing else self
+
+            def whole() -> Tensor:
+                operand = shared_operand(x, self.provider, lambda: ops.quantize(torch, cast(x)), sibling)
+                if operand is not None:
+                    return ops.gemm(torch, operand, data, scale, bias, out_dtype, out)
+                return int8_linear.landed(ops.linear(torch, cast(x), data, scale, bias, out_dtype), out)
+
+            if capturing:
+                return whole()
+            return _by_rows(torch, ops, x, cast, data, scale, bias, out_dtype, out, whole, self.provider)
 
         def int8_prologue(
             self,
@@ -432,6 +450,61 @@ def _native_leaf_class(torch: ModuleType) -> _LeafClass:
 
     _native_leaf_class._cached = NativeLinear  # type: ignore[attr-defined]
     return NativeLinear
+
+
+def _by_rows(
+    torch: ModuleType,
+    ops: _NativeOps,
+    x: Tensor,
+    cast: Callable[[Tensor], Tensor],
+    data: Tensor,
+    scale: Tensor,
+    bias: Tensor | None,
+    out_dtype: Dtype,
+    out: Tensor | None,
+    whole: Callable[[], Tensor],
+    provider: str,
+) -> Tensor:
+    """An 8-bit leaf's quantize and GEMM at the level native selection takes, as its token cuts are (`execution.cuts`):
+    whole (`whole`: the operand shared with its siblings, as before), or in bands of rows, each band's operand made and
+    read alone, its GEMM writing its rows of the output. A row's operand is its own (one scale a row), so a band is the
+    whole's arithmetic in a shorter GEMM. `cast` gives rows the GEMM's dtype (autocast's), a band's at a time. A call
+    whose whole is small runs whole before anything is asked (as `catch.cut` would, sooner: a decode step's calls)."""
+    from cozy_runtime.internal.execution import catch, sizing
+
+    width, n = int(x.shape[-1]), int(data.shape[0])
+    rows = x.numel() // max(width, 1)
+    product = 0 if out is not None else rows * n * out_dtype.itemsize
+    copied = width * out_dtype.itemsize if x.dtype != out_dtype else 0
+    if rows < 2 or not x.is_contiguous() or product + rows * (copied + width + 4) < catch._SMALL:
+        return whole()  # a strided input's bands would copy it whole first
+
+    held = made(x, provider)  # a sibling made the whole's operand already
+
+    def per(m: int) -> tuple[int, ...]:
+        # a row's cast, its int8 codes and f32 scale; none for the whole whose operand a sibling made
+        return product, 0 if held and m == rows else m * (copied + width + 4)
+
+    def run(level: int) -> Tensor:
+        if not level:
+            return whole()
+        flat = x.reshape(rows, width)
+        target = int8_linear.into(out, n)
+        result = target if target is not None else torch.empty(rows, n, dtype=out_dtype, device=x.device)
+        size = sizing.pieces(rows, level)
+        for at in range(0, rows, size):
+            catch.checkpoint()
+            band, into = cast(flat[at : at + size]), result[at : at + size]
+            operand = ops.quantize(torch, band)
+            if operand is None:
+                int8_linear.landed(ops.linear(torch, band, data, scale, bias, out_dtype), into)
+            else:
+                ops.gemm(torch, operand, data, scale, bias, out_dtype, into)
+        return int8_linear.landed(result.view(*x.shape[:-1], n), out)
+
+    # One site a weight shape: its leaves' needs differ only by their rows, which the menu's key holds.
+    found: Tensor = catch.cut(f"8bit:rows:{width}x{n}", sizing.levels(rows), sizing.levelled(rows, per), run)
+    return found
 
 
 def _leaf_geometry(replaced: object, data: Tensor) -> tuple[int, int, Tensor | None]:
@@ -529,6 +602,9 @@ class RowwiseNativeLeaf:
 
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
+
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
 
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         return 0
@@ -631,6 +707,9 @@ class Int8ConvRotNativeLeaf:
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
 
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
+
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         return 0
 
@@ -664,9 +743,7 @@ class _ConvLeaf(Protocol):
 
     def __call__(self, x: Tensor, /) -> Tensor: ...
     def served(self, x: Tensor) -> bool: ...
-    def convolve(
-        self, module: ModuleType, q: Tensor, qs: Tensor, residual: Tensor | None, dtype: Dtype
-    ) -> Tensor | None: ...
+    def encoded(self) -> _conv8.Filter: ...
 
 
 class _ConvLeafClass(Protocol):
@@ -757,8 +834,8 @@ def _conv_leaf_class(torch: ModuleType) -> _ConvLeafClass:
                     n = int(x.shape[0])
                     rows = x.contiguous(memory_format=torch.channels_last_3d).permute(0, 2, 3, 4, 1)
                     one = torch.ones((n, _conv8.CHANNELS), dtype=torch.float32, device=x.device)
-                    q, qs = _conv8.quantize(module, rows, one, torch.zeros_like(one), silu=False)
-                    fused = self.convolve(module, q, qs, None, x.dtype)
+                    # In bands of frames where the room is short, as the Conv3d it stands for is cut.
+                    fused = _conv8.cut(None, module, rows, one, torch.zeros_like(one), self.encoded(), x.dtype, silu=False)
                     if fused is not None:
                         return fused.permute(0, 4, 1, 2, 3)
             bias = None if self.bias is None else self.bias.to(x.dtype)
@@ -767,16 +844,12 @@ def _conv_leaf_class(torch: ModuleType) -> _ConvLeafClass:
             )
             return eager
 
-        def convolve(
-            self, module: ModuleType, q: Tensor, qs: Tensor, residual: Tensor | None, dtype: Dtype
-        ) -> Tensor | None:
-            """`_conv8.conv` with this filter, its bias and `residual` (NDHWC), on quantized rows; None where the
-            kernels do not serve it."""
+        def encoded(self) -> _conv8.Filter:
+            """This filter, its scales a (output channel, tap) and its f32 bias, as `_conv8` convolves it."""
             assert isinstance(self.padding, tuple)
             pad = cast("tuple[int, int, int]", self.padding)
             bias = None if self.bias is None else self.bias.float()
-            scale = self.scale.reshape(self.out_channels, -1)
-            return _conv8.conv(module, q, qs, self.weight, scale, bias, residual, pad, dtype)
+            return _conv8.Filter(self.weight, self.scale.reshape(self.out_channels, -1), bias, pad)
 
         def extra_repr(self) -> str:
             return (
@@ -880,6 +953,9 @@ class Int8ConvRotConvLeaf:
 
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
+
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
 
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         return 0
@@ -1024,6 +1100,9 @@ class W4a8NativeLeaf:
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
 
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
+
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         return 0
 
@@ -1148,6 +1227,9 @@ class Nvfp4NativeLeaf:
 
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
+
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
 
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         # As the MX leaf's: to_blocked's padded grid, reshape copy and final blocked copy.
@@ -1341,6 +1423,9 @@ class SvdqNvfp4NativeLeaf:
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
 
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
+
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         return 0
 
@@ -1502,6 +1587,9 @@ class MicroScaledNativeLeaf:
     def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
         return 8.0 * self.resident_bytes(parts) / max(numel, 1)
 
+    def wheel_refuses(self, sm: int) -> str:
+        return ""
+
     def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
         rows, cols = _blocked_shape(*parts["scale"].shape)
         return 3 * rows * cols  # to_blocked's padded grid, its reshape copy and the result
@@ -1543,4 +1631,168 @@ class MicroScaledNativeLeaf:
             self.encoding,
             in_features,
             out_features,
+        )
+
+
+def _ggml_leaf_class(torch: ModuleType) -> _LeafClass:
+    """`EncodedLinear` over a ggml weight's blocks: llama.cpp's matmuls (`ggml_linear`)."""
+    cached: _LeafClass | None = getattr(_ggml_leaf_class, "_cached", None)
+    if cached is not None:
+        return cached
+
+    class GgmlLinear(_leaf_class(torch)):  # type: ignore[misc]
+        def linear(
+            self, x: Tensor, prequantized: PreQuantized | None, out: Tensor | None = None
+        ) -> Tensor:
+            out_dtype = self.out_dtype
+            if torch.is_autocast_enabled(x.device.type):
+                out_dtype = torch.get_autocast_dtype(x.device.type)
+                x = x.to(out_dtype)
+            # It launches by pointer: a leaf run outside its model's forward has its blocks read in.
+            blocks, bias = read(self.blocks), read(self.bias)
+            return ggml_linear.linear(
+                torch, x, blocks, self.encoding, self.out_features, bias, out_dtype
+            )
+
+        def product(self, x: Tensor) -> Tensor:
+            """The linear in f32, as llama.cpp's kernels write it, with no rounding to the
+            model's dtype: for a caller whose next op rounds it where the model does (the
+            engine's fused kernels), which saves a cast a call."""
+            blocks, bias = read(self.blocks), read(self.bias)
+            return ggml_linear.linear(
+                torch, x, blocks, self.encoding, self.out_features, bias, torch.float32
+            )
+
+        def siblings(self, others: list[object], x: Tensor) -> list[Tensor] | None:
+            """This linear's and `others`' f32 products of one `x`, from one q8_1 quantize of it
+            (`ggml_linear.products`), where every one is a ggml leaf without bias that MMVQ serves
+            here; else None."""
+            leaves = [self, *others]
+            if not all(isinstance(o, GgmlLinear) and o.bias is None for o in leaves):
+                return None
+            weights = [(read(o.blocks), o.encoding, int(o.out_features)) for o in leaves]  # type: ignore[attr-defined]
+            return ggml_linear.products(torch, x, weights)
+
+    class GgmlEmbedding(_leaf_class(torch)):  # type: ignore[misc]
+        """A token table in ggml blocks, as llama.cpp's get_rows reads one: only the looked-up
+        rows decode."""
+
+        def forward(
+            self, x: Tensor, *, prequantized: PreQuantized | None = None, out: Tensor | None = None
+        ) -> Tensor:
+            blocks = read(self.blocks)
+            rows = blocks.index_select(0, x.reshape(-1))
+            table = ggml_linear.decoded(torch, self.encoding, rows, self.out_dtype)
+            looked: Tensor = table.view(*x.shape, -1)
+            return looked
+
+    _ggml_leaf_class._cached = GgmlLinear  # type: ignore[attr-defined]
+    _ggml_leaf_class._embedding = GgmlEmbedding  # type: ignore[attr-defined]
+    return GgmlLinear
+
+
+@dataclass(frozen=True, slots=True)
+class GgmlNativeLeaf:
+    """`ggml.*` ENCODED GEMM (xs-213): llama.cpp's block types as their own weights, multiplied by
+    llama.cpp's kernels (MMVQ, few-row MMQ, MMQ; `ggml_linear`) on a q8_1 activation, so a lane
+    llama-quantize's bytes make runs as llama.cpp runs it. Where the wheel has no kernel for the
+    card, the blocks decode to float (`wheel_refuses`)."""
+
+    encoding: str = "ggml.q4_k"
+    params: Params = ()
+
+    @property
+    def name(self) -> str:
+        return GGML
+
+    @property
+    def route(self) -> str:
+        return "encoded_gemm"
+
+    @property
+    def device_predicate(self) -> str:
+        return "cuda.sm80+"
+
+    @property
+    def schemes(self) -> frozenset[str]:
+        return frozenset(ggml_types.WRITTEN)
+
+    @property
+    def code_revision(self) -> str:
+        return "1"
+
+    @property
+    def suite(self) -> str:
+        return "ggml-native"
+
+    @property
+    def formats(self) -> frozenset[str]:
+        return frozenset({"int8"})
+
+    @property
+    def out_dtypes(self) -> frozenset[str]:
+        return frozenset({"bfloat16", "float16", "float32"})
+
+    @property
+    def required(self) -> frozenset[str]:
+        return frozenset({"blocks"})
+
+    @property
+    def optional(self) -> frozenset[str]:
+        return frozenset()
+
+    @property
+    def output_dtype_rule(self) -> str:
+        return "contract"
+
+    def wheel_refuses(self, sm: int) -> str:
+        """Why this card's wheel runs no ggml matmul, or ""."""
+        return ggml_linear.carried(sm)
+
+    def supports(self, shape: Sequence[int], params: Mapping[str, object]) -> str:
+        """Rank 2 in whole blocks; rows of whole 512-column chunks, which ggml's kernels read."""
+        why = _rank2(shape)
+        block = ggml_types.block(self.encoding) if self.encoding in ggml_types.WRITTEN else 0
+        if not why and dict(params) != {"block_size": block}:
+            why = f"{self.encoding} has block_size {block}; this weight's params are {dict(params)}"
+        if not why and int(shape[1]) % ggml_linear.ROW_PADDING:
+            why = (f"ggml's kernels read rows in {ggml_linear.ROW_PADDING}-column chunks; this "
+                   f"weight's rows are {shape[1]} long")  # fmt: skip
+        return why
+
+    def decode(self, torch: ModuleType, parts: Mapping[str, Tensor], destination: Tensor) -> None:
+        raise AssertionError(
+            "an encoded_gemm provider REPLACES the leaf; it never writes a float "
+            "destination — see LeafProvider.leaf"
+        )
+
+    def resident_bytes(self, parts: Mapping[str, RolePart]) -> int:
+        return sum(p.nbytes for p in parts.values())
+
+    def resident_bits_per_element(self, parts: Mapping[str, RolePart], numel: int) -> float:
+        return 8.0 * self.resident_bytes(parts) / max(numel, 1)
+
+    def fill_scratch_bytes(self, parts: Mapping[str, RolePart]) -> int:
+        return 0
+
+    def leaf(
+        self, torch: ModuleType, parts: Mapping[str, Tensor], replaced: object, out_dtype: Dtype
+    ) -> Leaf:
+        blocks = parts["blocks"]
+        if (placed := placed_device()).type == "cuda":
+            ggml_linear.prime(torch, placed.index or 0)
+        rows, units = int(blocks.shape[0]), int(blocks.shape[1])
+        # A token table (llama.cpp's token_embd) is looked up, not multiplied.
+        embedding = hasattr(replaced, "num_embeddings") and not hasattr(replaced, "in_features")
+        linear = _ggml_leaf_class(torch)
+        build = _ggml_leaf_class._embedding if embedding else linear  # type: ignore[attr-defined]
+        return build(
+            None,
+            {"blocks": blocks},
+            getattr(replaced, "bias", None),
+            out_dtype,
+            self.name,
+            self.encoding,
+            units * ggml_types.block(self.encoding),
+            rows,
         )

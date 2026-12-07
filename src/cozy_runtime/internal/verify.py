@@ -19,8 +19,8 @@ so an upgrade or a driver update checks it again, and it names its boot: a probe
 interrupted says nothing of its kernel. A device that ran out of memory during the probe keeps
 nothing: the error raises for the memory manager.
 
-A kernel first opens at a leaf's bind, inside its model's construction: the probe runs with the
-construction guard stepped aside (`derive.placing`), as the runtime's own placement does.
+A kernel first opens at a leaf's bind, once its model's construction has ended (`Loader._commit`),
+or on a kernel thread: no construction guard or one-card view reaches a probe.
 """
 
 from __future__ import annotations
@@ -44,7 +44,6 @@ from cozy_runtime._build_provenance import COMMIT
 from cozy_runtime.author import _request_path as request_path
 from cozy_runtime.author._errors import Fault, fault, is_capacity
 from cozy_runtime.internal import accel, filelock, kernel_cache
-from cozy_runtime.internal.derive import placing
 from cozy_runtime.internal.encoding.formats import Tensor
 
 #: The unfinished-probe markers under the machine's kernel store.
@@ -115,6 +114,53 @@ def verified(kernel: str, artifact: str, sm: int, probe: Callable[[], Verdict]) 
     return known
 
 
+@contextmanager
+def guarded(kernel: str, artifact: str, sm: int) -> Iterator[None]:
+    """A block that may crash its process outside any probe (a kernel's first real launch): its
+    marker is held while it runs, so a crash refuses `kernel` in this boot's next processes of this
+    Runtime build here (`crashed`), as a probe's does."""
+    key = (kernel, artifact, sm, accel.driver_version(), RUNTIME)
+    path = _path(key)
+    if path is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            path = None
+    if path is None:
+        yield
+        return
+    with _armed(path.parent) as crash:
+        _write(path, key, Verdict(False, CRASHED), crash)
+        try:
+            yield
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def remember_crash(kernel: str, artifact: str, sm: int, why: str) -> None:
+    """A crash this process saw in another (a child that checked `kernel`, ended by a signal):
+    `kernel` is refused in this boot's next processes of this Runtime build here, as when its
+    probe crashes this one (`crashed`)."""
+    key = (kernel, artifact, sm, accel.driver_version(), RUNTIME)
+    path = _path(key)
+    if path is None:
+        return
+    crash = f"fault-{path.stem}"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        (path.parent / crash).write_text(why)
+    except OSError:
+        return
+    _write(path, key, Verdict(False, CRASHED), crash)
+
+
+def crashed(kernel: str, artifact: str, sm: int) -> bool:
+    """Whether a probe or a `guarded` block of `kernel` crashed an earlier process of this Runtime
+    build here, this boot."""
+    path = _path((kernel, artifact, sm, accel.driver_version(), RUNTIME))
+    return path is not None and _crashed(path)
+
+
 def _probed(key: Key, probe: Callable[[], Verdict]) -> Verdict:
     path = _path(key)
     if path is None:
@@ -174,8 +220,7 @@ def _run(probe: Callable[[], Verdict]) -> Verdict:
     """The probe's verdict; one that raises fails, except when the device ran out, which says
     nothing about the kernel and raises for the memory manager to answer."""
     try:
-        with placing():  # the runtime's own allocations, never an author's construction
-            return probe()
+        return probe()
     except Exception as exc:
         if is_capacity(exc):
             raise

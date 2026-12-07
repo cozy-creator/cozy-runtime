@@ -62,9 +62,12 @@ from cozy_runtime.accel.kernels import (
     Plan,
     PreQuantized,
     TritonEntry,
+    Readers,
     TritonKernels,
     int8_rows,
     quantize_once,
+    release,
+    shared_scope,
 )
 from cozy_runtime.internal import kernel_ready, prebuilt
 
@@ -339,6 +342,7 @@ if TYPE_CHECKING:
         weight: Tensor | None
         eps: float
         _cozy_rope: _RopeCall | None
+        _cozy_shared: Tensor | None
         _cozy_eager: Callable[[Tensor], Tensor]
 
         def __call__(self, x: Tensor, /) -> Tensor: ...
@@ -367,6 +371,7 @@ if TYPE_CHECKING:
         dilation: tuple[int, ...]
         groups: int
         _cozy_lone: tuple[int, int]
+        _cozy_lone_conv: Callable[[Tensor, Tensor, Tensor | None], Tensor]
         _cozy_eager: Callable[[Tensor, Tensor | None], Tensor]
 
     class _FusedConvBlock(nn.Module):
@@ -382,9 +387,7 @@ if TYPE_CHECKING:
         provider: str
 
         def served(self, x: Tensor) -> bool: ...
-        def convolve(
-            self, module: ModuleType, q: Tensor, qs: Tensor, residual: Tensor | None, dtype: torch.dtype
-        ) -> Tensor | None: ...
+        def encoded(self) -> _conv8.Filter: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,12 +628,20 @@ def _call_attention(
         entry = cast("TritonEntry", layout.entries.rope)  # a layout with a rope has its entry
         for norm in site.qk:
             norm._cozy_rope = (launch, entry, tables, layout)
+    # The attention's projections read the normed rows: their operand goes once the last has (the layout's reader
+    # count, learned from its blocks' calls), or at its q/k norm, which follows them; never after the kernel.
+    for norm in site.qk:
+        norm._cozy_shared = normed
     try:
-        with quantize_once(normed), _selected(site.attention):
+        with shared_scope((normed,), _READERS.setdefault(id(layout), Readers())), _selected(site.attention):
             return site.attention(normed, **call)
     finally:
         for norm in site.qk:
-            norm._cozy_rope = None
+            norm._cozy_rope = norm._cozy_shared = None
+
+
+#: Each block layout's count of leaves that read its normed rows in the attention module (`kernels.Readers`).
+_READERS: dict[int, Readers] = {}
 
 
 @contextmanager
@@ -780,14 +791,29 @@ type _Rotary = Tensor | tuple[Tensor, Tensor]
 
 
 def _head_norm_forward(self: _HeadNorm, hidden_states: Tensor) -> Tensor:
+    if self._cozy_shared is not None:  # the projections it follows have run: their shared operand goes
+        release(self._cozy_shared)
     rope = self._cozy_rope
     # fp16 rows: the fp16 projection, or a processor's fp32 upcast of it.
     if rope is None or hidden_states.dim() != 4 or not _fusable(rope[3], hidden_states):
-        return self._cozy_eager(hidden_states)
+        return _head_norm_eager(self, hidden_states)
     launch, entry, tables, layout = rope
     return _kernels.head_norm_rope(
         launch, entry, hidden_states, self.weight, self.eps, tables, layout.dtype
     )
+
+
+def _head_norm_eager(norm: _HeadNorm, hidden: Tensor) -> Tensor:
+    """The replaced norm's own forward (a block still building its kernels, a call with no RoPE), cut as
+    `execution.cuts` cuts a per-row norm: in pieces of whole rows where the room is short. A head norm reduces each
+    row of its last axis alone (what `head_norm_rope` computes), so a piece is the whole's arithmetic."""
+    from cozy_runtime.internal.execution import catch, cuts
+
+    def eager(x: object, *args: object, **kwargs: object) -> object:
+        return norm._cozy_eager(cast("Tensor", x))
+
+    cut = cuts._norm(catch.site("head-norm") or "head-norm", norm, eager)
+    return cast("Tensor", cut(hidden))
 
 
 _FUSED: dict[tuple[type[nn.Module], str], type] = {}
@@ -814,6 +840,7 @@ def _fused[M: nn.Module](cls: type[M], kind: str) -> type[M]:
             body["forward"] = _identity_forward
         elif kind == "lone-conv":
             body["forward"] = _lone_conv_forward
+            body["_cozy_lone_conv"] = _lone_conv
         elif kind == "nearest":
             body["forward"] = torch.nn.Upsample.forward
         elif kind == "causal-conv":
@@ -827,7 +854,7 @@ def _fused[M: nn.Module](cls: type[M], kind: str) -> type[M]:
         elif kind == "int8-temporal":
             body["forward"] = _int8_temporal_forward
         else:
-            body |= {"forward": _head_norm_forward, "_cozy_rope": None}
+            body |= {"forward": _head_norm_forward, "_cozy_rope": None, "_cozy_shared": None}
         _FUSED[(cls, kind)] = type(f"Fused{cls.__name__}", (cls,), body)
     return cast("type[M]", _FUSED[(cls, kind)])  # a subclass of `cls`
 
@@ -1107,19 +1134,23 @@ class LoneFrame:
     upsample: type[nn.Module] | None = None
 
 
-def _lone_conv_forward(self: _FusedConv, x: Tensor, cache_x: Tensor | None = None) -> Tensor:
-    if cache_x is not None or x.dim() != 5 or x.shape[2] != 1:
-        return self._cozy_eager(x, cache_x)
-    weight = self.weight if self.weight.dim() == 4 else self.weight[:, :, -1]
-    y = torch.nn.functional.conv2d(
-        x[:, :, 0],
+def _lone_conv(self: _FusedConv, x: Tensor, weight: Tensor, bias: Tensor | None) -> Tensor:
+    return torch.nn.functional.conv2d(
+        x,
         weight,
-        self.bias,
+        bias,
         self.stride[-2:],
         self._cozy_lone,
         self.dilation[-2:],
         self.groups,
     )
+
+
+def _lone_conv_forward(self: _FusedConv, x: Tensor, cache_x: Tensor | None = None) -> Tensor:
+    if cache_x is not None or x.dim() != 5 or x.shape[2] != 1:
+        return self._cozy_eager(x, cache_x)
+    weight = self.weight if self.weight.dim() == 4 else self.weight[:, :, -1]
+    y = self._cozy_lone_conv(x[:, :, 0], weight, self.bias)
     return y.unsqueeze(2)
 
 
@@ -1543,7 +1574,8 @@ class ConvBlocks:
     are the int8 conv leaves of an int8 lane (`encoding.leaves.Int8ConvRotConvLeaf`), and each `silu(norm(x))` in front
     of one is a single pass that also rotates and quantizes it (`accel.fusion._conv8`): a GroupNorm over the whole
     sample (all its frames), its affine and any modulation folded into one per-channel affine. A residual rides the
-    conv's epilogue. `blocks` declare the forwards Runtime takes over: `ConvResidual` (with a `ConvModulation`, its
+    conv's epilogue. Each conv runs in bands of frames where the room is short (`_conv8.cut`), as the Conv3d it stands
+    for is cut, and a step's output goes over the intermediate it read. `blocks` declare the forwards Runtime takes over: `ConvResidual` (with a `ConvModulation`, its
     forward takes `(x, emb)`) and `TemporalMix`. A block whose convs are not int8 leaves (a 16-bit lane), a card or
     shape the kernels do not serve, runs eager."""
 
@@ -1581,10 +1613,11 @@ class ConvBlocks:
 
 @dataclass(frozen=True, slots=True)
 class _BlocksSite:
-    """An installed `ConvBlocks` block: its declaration and the device it serves on."""
+    """An installed `ConvBlocks` block: its declaration, the device it serves on and its path (its cuts' sites)."""
 
     declared: ConvResidual | TemporalMix
     index: int
+    path: str
 
 
 def _int8_leaf(module: nn.Module | None) -> bool:
@@ -1628,14 +1661,16 @@ def _int8_residual_forward(self: nn.Module, x: Tensor, *args: object, **kwargs: 
             scale, shift = made.reshape(made.shape[0], -1).chunk(2, dim=1)
         mean, rstd = _conv8.stats(module, h, norm.num_groups, norm.eps)
         a, b = _conv8.affine(mean, rstd, norm.weight, norm.bias, scale, shift)
-        q, qs = _conv8.quantize(module, h, a, b, silu=True)
         residual = None
         if at == len(steps) - 1:
             shortcut = None if declared.shortcut is None else self.get_submodule(declared.shortcut)
             residual = rows
             if shortcut is not None and type(shortcut) is not torch.nn.Identity:
                 residual = _rows(cast("Tensor", shortcut(x)))
-        out = conv.convolve(module, q, qs, residual, x.dtype)
+        # Cut by frames as the Conv3d it stands for is; a step's own intermediate is dead once read, so the next
+        # step's output goes over it.
+        out = _conv8.cut(f"{site.path}:frames#{at}", module, h, a, b, conv.encoded(), x.dtype,
+                         residual=residual, into=None if h is rows else h)  # fmt: skip
         if out is None:
             raise RuntimeError(f"cozy conv8: a served conv of {type(self).__name__} was refused")
         h = out
@@ -1657,8 +1692,8 @@ def _int8_temporal_forward(self: nn.Module, x: Tensor, *args: object, **kwargs: 
     a, b = _conv8.affine(mean, rstd, norm.weight, norm.bias)
     taps = depthwise.weight.float().reshape(_conv8.CHANNELS, _conv8.TEMPORAL_TAPS)
     bias = None if depthwise.bias is None else depthwise.bias.float()
-    q, qs = _conv8.temporal(module, rows, a, b, taps, bias)
-    out = pointwise.convolve(module, q, qs, rows, x.dtype)
+    out = _conv8.cut(f"{site.path}:frames", module, rows, a, b, pointwise.encoded(), x.dtype, mix=(taps, bias),
+                     residual=rows)  # fmt: skip
     if out is None:
         raise RuntimeError(f"cozy conv8: the pointwise conv of {type(self).__name__} was refused")
     return out.permute(0, 4, 1, 2, 3)
@@ -1735,7 +1770,7 @@ def install_conv_blocks(plan: Plan, layout: ConvBlocks, *roots: nn.Module) -> st
                 if type(block) is not declared.block or "forward" in vars(block):
                     continue
                 _check_blocks(declared, block, path)
-                sites.append((block, kind, _BlocksSite(declared, index)))
+                sites.append((block, kind, _BlocksSite(declared, index, path)))
     except _Mismatch as exc:
         return report(str(exc))
     read = [

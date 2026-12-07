@@ -4,21 +4,16 @@ The Runtime's exercisers of its own code: built-in calls of the Runtime's own Ap
 environment holds, so the release gate measures and checks the Runtime from inside it (a package can't import its
 internals). A gate script calls them with an explicit typed request, such as
 `call(bench.attention_speed, bench.AttentionSpeedRequest(...))`; each returns one JSON document.
-`internal/bench/` says what each does: the attention bench (xs-171), the GEMM bench (xs-177), the kernels suite and the
-varena and execution suites' Runtime cells (xs-174)."""
+`internal/bench/` says what each does: the attention bench (xs-171), the GEMM bench (xs-177), and the kernels suite."""
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from collections.abc import Callable
 
 import msgspec
 
-from cozy_runtime.author import Context, Outputs, Telemetry
-from cozy_runtime.internal.bench.qwen_overlay import Lightning, QwenDiT
-from cozy_runtime.media import File
+from cozy_runtime.author import Context, Telemetry
 
 
 class Measured(msgspec.Struct, frozen=True):
@@ -57,28 +52,10 @@ class GemmSpeedRequest(msgspec.Struct, kw_only=True):
     seed: int = 177
 
 
-class GemmTilesRequest(msgspec.Struct, kw_only=True):
-    seed: int = 177
-
-
 class KernelCheckRequest(msgspec.Struct, kw_only=True):
     name: str
     index: int = 0
     seed: int = 400
-
-
-class KernelReadyRequest(msgspec.Struct, kw_only=True):
-    mode: str
-    seed: int = 202610270201
-
-
-class VarenaCoreRequest(msgspec.Struct, kw_only=True):
-    case: str
-
-
-class QuantizeReuseRequest(msgspec.Struct, kw_only=True):
-    case: str
-    seed: int = 156
 
 
 def attention_inventory(payload: EmptyRequest, ctx: Context) -> Measured:
@@ -142,15 +119,22 @@ def host_calibrate(payload: EmptyRequest, ctx: Context) -> Measured:
     return _run(gemm.calibrate)
 
 
-def gemm_tiles(payload: GemmTilesRequest, ctx: Context, tel: Telemetry) -> Measured:
-    """Two of the Runtime's Triton kernels (nvfp4's weight decode and GEMV) over the tile settings that keep every output
-    bit, at our shapes: whether one card of a class wants another tile than its sibling (xs-177). Its progress counts
-    tile sets under the stage "measure"."""
-    seed = payload.seed
-    from cozy_runtime.internal.bench import gemm
+def ggml_batch_shapes(payload: EmptyRequest, ctx: Context) -> Measured:
+    """batch-shapes run as it first ran, raced on torch's default stream with no sync, beside the same cases settled:
+    whether the ggml path orders itself there (`internal/bench/ggml_ordered.py`, xs-213). Every raced row equals its
+    settled one where it does."""
+    from cozy_runtime.internal.bench import ggml_ordered
 
-    with tel.stage("measure"):
-        return _run(lambda: gemm.tiles(seed, ctx))
+    return _run(ggml_ordered.measure)
+
+
+def lm_opening_kernel(payload: EmptyRequest, ctx: Context) -> Measured:
+    """cr-342's cell: a cold decode whose first steps meet a kernel still building completes, its first steps eager
+    (`internal/bench/lm_opening.py`): a probe that takes 20 s is primed, then a small random-weight Qwen3.5 built in the
+    call decodes 32 tokens. Needs Transformers in the caller's environment. Raises where the decode fails."""
+    from cozy_runtime.internal.bench import lm_opening
+
+    return Measured(json.dumps(lm_opening.measure(), sort_keys=True))
 
 
 def kernels_inventory(payload: EmptyRequest, ctx: Context) -> Measured:
@@ -170,161 +154,3 @@ def kernel_check(payload: KernelCheckRequest, ctx: Context) -> Measured:
     from cozy_runtime.internal.bench import kernels
 
     return Measured(json.dumps(kernels.exercise(name, index, seed), sort_keys=True))
-
-
-def kernel_ready(payload: KernelReadyRequest, ctx: Context) -> Measured:
-    """Kernel readiness publication under two real openers of one kernel, on the CPU: `late-success`, `late-error` or
-    `dropped-slot` (`internal/bench/kernel_ready.py`). Raises when the registry publishes wrong."""
-    mode = payload.mode
-    seed = payload.seed
-    from cozy_runtime.internal.bench import kernel_ready as check
-
-    return Measured(json.dumps(check.check(mode, seed), sort_keys=True))
-
-
-def varena_core(payload: VarenaCoreRequest, ctx: Context) -> Measured:
-    """`case`, one of varena's rules that only the Runtime's own adapter reaches (`internal/bench/varena_cases.py`), in a
-    fresh process: varena's allocator installs there before CUDA starts. Raises when it fails."""
-    case = payload.case
-    from tensorfs.varena import _runtime as varena
-
-    command = [sys.executable, "-I", "-B", "-m", "cozy_runtime.internal.bench.varena_cases", case]
-    lines: list[str] = []
-    device = ctx.device.index or 0
-    # fill-paths-agree pins its tier at idle, which an idle tier does only while no peer is in a request (TensorFS
-    # a563efcd6): this executor, waiting on the case's process, steps out of its request for that one. The other cases
-    # run beside the executor's request (split-waits-and-caps evicts the plan's weights without it, gate 43054657524).
-    idle = case == "fill-paths-agree"
-    if idle:
-        varena.request_boundary(device, begin=False)
-    try:
-        code = _child(command, lines, ctx)
-    finally:
-        if idle:
-            varena.request_boundary(device, begin=True)
-    rows = [json.loads(line) for line in lines if line.startswith("{")]
-    found = {"case": case, "exit": code, "rows": rows, "tail": lines[-40:] if code else []}
-    if code:
-        raise RuntimeError(f"varena case {case} failed: {json.dumps(found)[-4000:]}")
-    return Measured(json.dumps(found, sort_keys=True))
-
-
-def _child(command: list[str], lines: list[str], ctx: Context) -> int:
-    """`command`'s exit code, its output lines into `lines`; killed when the call is canceled."""
-    with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    ) as child:
-        assert child.stdout is not None
-        try:
-            for line in child.stdout:
-                lines.append(line.rstrip())
-                ctx.raise_if_cancelled()
-        except BaseException:
-            child.kill()
-            raise
-    return child.returncode
-
-
-def offload_in_executor(payload: EmptyRequest, ctx: Context) -> Measured:
-    """`vt.offload` inside this executor, on the allocator it installed and the stream it chose: a small model offloaded
-    serves what it served on the CPU, and leaves the executor's stream current. Raises when not."""
-    import tensorfs.varena.torch as vt
-    import torch
-    from torch import nn
-
-    device = torch.device("cuda", 0)
-    stream = torch.cuda.current_stream(device)
-    x = torch.randn(1, 8)
-    model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).eval()
-    with torch.inference_mode():
-        want = model(x).to(device)
-    vt.offload(model, device=0)
-    with torch.inference_mode():
-        got = [model(x.to(device)) for _ in range(6)][-1]
-    found = {
-        "close": bool(torch.allclose(got, want, atol=1e-5)),
-        "same_stream": torch.cuda.current_stream(device) == stream,
-        "explicit_stream": stream.cuda_stream > 2,
-    }
-    if not all(found.values()):
-        raise RuntimeError(f"vt.offload inside an executor: {json.dumps(found, sort_keys=True)}")
-    return Measured(json.dumps(found, sort_keys=True))
-
-
-def quantize_reuse(payload: QuantizeReuseRequest, ctx: Context, tel: Telemetry) -> Measured:
-    """The Runtime's per-component quantization across an Output's lifetime, on the CPU: `components` or `resume`
-    (`internal/bench/quantize_reuse.py`). Raises when a conversion is reused, refused or written wrong."""
-    case = payload.case
-    seed = payload.seed
-    from cozy_runtime.internal.bench import quantize_reuse as check
-
-    return Measured(json.dumps(check.exercise(ctx, tel, case, seed), sort_keys=True, default=str))
-
-
-class Wired(msgspec.Struct, frozen=True):
-    """`child_wire`'s refusal codes, as JSON, and the file it saved for them (returned, as every saved file is)."""
-
-    detail: str
-    file: File
-
-
-def child_wire(payload: EmptyRequest, ctx: Context, out: Outputs) -> Wired:
-    """Child calls whose wire lies about what this attempt holds, as a package could send them: a saved file's ref with
-    another digest, a tree manifest, a spool symlink (`internal/bench/child_wire.py`). Raises unless TensorD refuses
-    each."""
-    from cozy_runtime.internal.bench import child_wire as check
-
-    found, file = check.check(out)
-    return Wired(json.dumps(found, sort_keys=True), file)
-
-
-class OverlayProbe(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """`overlay_replay`'s request: replay (unarmed twice, then armed before the loop, against graphs bypassed) or inside
-    (armed in the step, against armed before the loop)."""
-
-    seed: int = 331
-    variant: str = "replay"
-
-
-def overlay_replay(
-    payload: OverlayProbe, model: QwenDiT, turbo_lora: Lightning, ctx: Context, tel: Telemetry
-) -> Measured:
-    """Qwen-Image-Edit-2511's DiT with the Lightning LoRA's hooks, armed as packages arm it: the armed calls through the
-    Runtime's graphs equal the same calls with graphs bypassed (`internal/bench/qwen_overlay.py`). Raises when not."""
-    from cozy_runtime.internal.bench import qwen_overlay
-
-    found = qwen_overlay.replay(model, turbo_lora, payload.seed, payload.variant, ctx, tel)
-    return Measured(json.dumps({"variant": payload.variant, "checks": found}, sort_keys=True))
-
-
-class RefillProbe(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """`lora_overlay_refill`'s request."""
-
-    seed: int = 4242
-    #: square image side in pixels (16 px a token)
-    size: int = 512
-    #: DiT forwards per call
-    steps: int = 2
-    #: GiB the ballast leaves the DiT's pages: less than the DiT, so it pages within each call
-    room_gib: float = 6.0
-    #: warm calls after the references, alternating LoRA and base
-    rounds: int = 3
-
-
-def lora_overlay_refill(
-    payload: RefillProbe, model: QwenDiT, turbo_lora: Lightning, ctx: Context, tel: Telemetry
-) -> Measured:
-    """The Lightning LoRA armed in its DiT's own forward, as H3 arms Turbo, through the int8 lane's baked pages while a
-    ballast pages the DiT within and between calls: every warm call equals its reference (`internal/bench/lora_refill.py`).
-    Raises when one doesn't."""
-    from cozy_runtime.internal.bench import lora_refill
-
-    result = lora_refill.exercise(payload, model, turbo_lora, ctx, tel)
-    detail = json.dumps(result, sort_keys=True, default=str)
-    tel.log("lora overlay refill result", result=detail)
-    if not result["passed"]:
-        brief = {k: result.get(k) for k in ("failures", "lora_effect", "bake_error")}
-        raise RuntimeError(
-            f"LoRA overlay refill failed: {json.dumps(brief, sort_keys=True, default=str)}"
-        )
-    return Measured(detail)

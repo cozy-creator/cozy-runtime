@@ -33,6 +33,7 @@ from __future__ import annotations
 import contextvars
 import enum
 import functools
+import gc
 import itertools
 import math
 import sys
@@ -107,15 +108,11 @@ if TYPE_CHECKING:
     type _Counts = tuple[int, int, float, float, float]
 
 BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar("cozy_graphs_bypass", default=False)
-#: Gates only, never a setting: every path records at its first sight, whatever it would save, so
-#: a gate build proves each model captures and replays (cr-297). False in every release.
-FORCE = False
 #: A dev machine's (`dev = true` in its config.toml, sent in the executor's `Start`): its replays
 #: are audited.
 AUDIT = False
-#: Under `FORCE` or `AUDIT`, every this-many-th replay of a region also runs as written from the
-#: same state and the two are compared (`_Audit`): a graph that drifts from its call after its one
-#: check goes
+#: Under `AUDIT`, every this-many-th replay of a region also runs as written from the same state
+#: and the two are compared (`_Audit`): a graph that drifts from its call after its one check goes
 _AUDIT = 16
 #: Set while a region warms up its capture: the regions under it run as written.
 _WARMING = contextvars.ContextVar("cozy_graphs_warming", default=False)
@@ -328,6 +325,8 @@ def capture(
     *,
     alone: bool,
     fits: Callable[[int], str] | None = None,
+    keep_graph: bool = False,
+    on_retry: Callable[[], None] | None = None,
 ) -> tuple[CUDAGraph | None, str]:
     """Record a pure computation into Varena's capture pool, `reserve` bytes of it prepared first:
     refused there (`varena.Exhausted`), nothing is captured. `fits(bytes)` says why a pool of that
@@ -346,6 +345,7 @@ def capture(
     capture finds no room for outside its pool fails it, as a device fault does.
 
     Bindings and outputs remain caller-owned; `step` runs again after a short attempt.
+    `keep_graph`: the graph keeps its `cudaGraph_t` for a launcher (`domain.cuda_graph`).
     """
     from cozy_runtime.internal.execution.catch import CURRENT as REQUEST
 
@@ -364,7 +364,7 @@ def capture(
             raise
         refused = vt.ooms(owner.device)
         try:
-            return _capture(torch, step, pool, owner, reserve)
+            return _capture(torch, step, pool, owner, reserve, keep_graph)
         except Exception as exc:
             short = 0
             if is_capacity(exc) and not isinstance(exc, varena.Exhausted):
@@ -372,6 +372,8 @@ def capture(
             if not short:
                 raise
             unwind(exc)  # its tensors leave the pool before it is prepared again
+            if on_retry is not None:
+                on_retry()
         if (request := REQUEST.get()) is not None:  # answered here, for the contract's count
             request.regrown += vt.ooms(owner.device) - refused
         if alone:
@@ -388,9 +390,10 @@ def _capture(
     pool: domain.Pool,
     owner: domain.Domain,
     reserve: int,
+    keep_graph: bool = False,
 ) -> tuple[CUDAGraph | None, str]:
     """One capture into `pool`, prepared with `reserve`."""
-    graph = domain.cuda_graph()
+    graph = domain.cuda_graph(keep_graph=keep_graph)
     current: Stream = torch.cuda.current_stream()
     # cast: an initialized domain's streams and events (`Domain.initialize`), as each capture's
     stream, work = cast("Stream", owner.control), cast("Stream", owner.stream)
@@ -428,7 +431,7 @@ def _capture(
             )
             error.error_code = 999
             raise error from failure
-    if isinstance(failure, Building | Yielded | observe.HostRead) or (
+    if isinstance(failure, Building | Yielded | observe.HostRead | _CaptureEscape) or (
         failure is not None and is_capacity(failure)
     ):
         raise failure
@@ -436,7 +439,9 @@ def _capture(
         if fault(failure) in (Fault.STICKY, Fault.DEVICE):
             if getattr(failure, "error_code", None) not in CAPTURE_ERRORS:
                 raise failure
-        return None, f"{type(failure).__name__}: {failure}".splitlines()[0][:300]
+        why = f"{type(failure).__name__}: {failure}".splitlines()[0][:300]
+        unwind(failure)  # release any capture-pool locals held by its traceback frames
+        return None, why
     owner.graphs.add(graph)
     return graph, ""
 
@@ -496,8 +501,10 @@ class _Recording:
         self.levels = _levels()
         #: its region's attempt count at its last replay: the least recent goes first (`_admit`)
         self.used = 0
-        #: the module attributes its capture read (`_reading`): (module, name, value, plain)
-        self.reads: tuple[tuple[Module, str, object, bool], ...] = ()
+        #: the module attributes its capture read (`_reading`): (module, name, value, plain), each
+        #: module held weakly: a copy its call made (`rows`' window of a leaf) holds bound weight
+        #: views, whose pins would otherwise last as long as the graph (var-030 §9)
+        self.reads: tuple[tuple[weakref.ref[Module], str, object, bool], ...] = ()
         #: the region generation its read guards last held at
         self.guarded = -1
         #: its replays in a row that found weights gone and refilled them (`_REFILLS`)
@@ -1573,7 +1580,7 @@ def _region_path(
         recorder.began = recorder.latest
     if key in recorder.paths:
         audit: list[_Audit] | None = (
-            [] if (FORCE or AUDIT) and recorder.replays % _AUDIT == _AUDIT - 1 else None
+            [] if AUDIT and recorder.replays % _AUDIT == _AUDIT - 1 else None
         )
         result = _replay_call(torch, module, recorder, key, leaves, placed, audit)
         if audit and result is not _EAGER and result is not _STALE:
@@ -1585,26 +1592,6 @@ def _region_path(
             return result
         # No graph of this path holds now (what it read outside the call is gone, or a module
         # attribute it read has another value): this call records one.
-    if (
-        FORCE
-        and key not in recorder.seen
-        and key not in recorder.failed
-        and key not in recorder.judged
-        and recorder.eager.calls  # a region's first call autotunes and pages in
-    ):
-        # Gates only: every path records at its first sight, sized by its region's peak.
-        peak = max((s.peak or 0 for s in recorder.seen.values()), default=0)
-        # Recorded, timed events: `device_ms` reads the time between them (two never recorded
-        # raised there once the capture succeeded).
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record()
-        end.record()
-        warm = _Seen(0.0, 0.0, start, end, peak or None)
-        result = _capture_call(
-            torch, module, recorder, call, key, spec, leaves, (args, kwargs), placed, warm
-        )
-        if result is not _EAGER:
-            return result
     if (seen := recorder.seen.get(key)) is not None and key not in recorder.failed:
         if key not in recorder.judged:
             if (changed := recorder.impure.get(key)) is None:
@@ -1632,7 +1619,14 @@ def _region_path(
             _queue(torch, module, recorder, call, key, spec, leaves, placed)
     result = _first(torch, recorder, key, lambda: call(module, *args, **kwargs))
     if key not in recorder.failed and key not in recorder.judged:
-        _settle(torch, module, recorder, key, (args, kwargs))
+        if not _clonable(torch, result):
+            # Its first call already returned a non-tensor-tree output (e.g. a Transformers
+            # output carrying a DynamicCache): refuse here so the second call never enters
+            # CUDA graph capture and mutates caller objects (var-039).
+            with recorder.lock:
+                _failed(module, recorder, key, "output is not a tensor tree", None)
+        else:
+            _settle(torch, module, recorder, key, (args, kwargs))
     return result
 
 
@@ -1917,17 +1911,67 @@ class _OverCard(Exception):
     """A capture's pool can't sit beside its graph's weights (`_over_card`): it runs as written."""
 
 
-#: why a call that took a split's host rung records no graph (`_Seen.hosted`)
+class _CaptureEscape(RuntimeError):
+    """A tensor allocated during CUDA graph capture escaped into external state (var-039):
+    its kernels were recorded, not executed, so continuing would silently corrupt output."""
+
+
+def _pool_capture_live(
+    pool: domain.Pool, held: Sequence[Tensor], device: int
+) -> tuple[int, int]:
+    """Live blocks and bytes born in `pool`'s latest capture outside `held` (var-039)."""
+    live = cast(
+        "Callable[[tuple[int, int], Sequence[Tensor], int], tuple[int, int]] | None",
+        getattr(vt, "pool_capture_live", None),
+    )
+    return live(pool.handle, held, device) if live is not None else (0, 0)
+
+
+def _check_capture_escaped(
+    module: Module, pool: domain.Pool, device: int, held: Sequence[Tensor] = ()
+) -> None:
+    """Fail loudly if this capture left any uninitialized pool tensor alive outside `held`."""
+    blocks, nbytes = _pool_capture_live(pool, held, device)
+    if blocks:
+        gc.collect()
+        blocks, nbytes = _pool_capture_live(pool, held, device)
+    if blocks:
+        raise _CaptureEscape(
+            f"{_name(module)}: {blocks} tensor(s) ({nbytes / (1 << 20):.1f} MiB) allocated "
+            "during CUDA graph capture escaped into external state; its contents were never "
+            "computed"
+        )
+
+
+#: why a call that took a split's host rung, or varena's last resort, records no graph
+#: (`_Seen.hosted`)
 _HOSTED = (
-    "a split in it kept its whole in host memory: a graph would need that whole on the card, "
-    "beside its weights, which had no room for it"
+    "it kept memory on the host the card had no room for (a split's whole, or what varena's last "
+    "resort held): a graph would need it on the card, beside its weights"
 )
 
 
 def _made() -> int:
+    """Host wholes made and allocations varena's last resort served, in this process."""
     from cozy_runtime.internal.execution import pinned  # with Torch: imported once a call runs
 
-    return pinned.made()
+    hosted = getattr(vt, "hosted", None)  # a TensorFS with the last resort
+    served = hosted(_current_device()) if hosted is not None else 0
+    return pinned.made() + served
+
+
+def _current_device() -> int:
+    import torch
+
+    return torch.cuda.current_device() if torch.cuda.is_initialized() else 0
+
+
+def _fallback() -> AbstractContextManager[object]:
+    """A graph is only speed: what its recording or check is refused, the call answers by running
+    as written (`_short`), never with varena's last resort (cr-333)."""
+    from cozy_runtime.internal.execution import catch  # it imports residency, which imports this
+
+    return catch.fallback(True)
 
 
 def _pool_key(module: Module, leaves: Sequence[object], device: int) -> str:
@@ -1970,8 +2014,6 @@ def _fits(
     key = _pool_key(module, leaves, device)
 
     def fits(pool: int) -> str:
-        if FORCE:
-            return ""
         why = _over_card(device, placed, recorder, pool, live)
         if why and key and pool > rungs.pool(key):
             rungs.put(key, pool)
@@ -2073,12 +2115,12 @@ def _capture_call(
     written and tries again at a later call; one the code refuses, or a mismatch, runs as
     written for the process, and the run says why. Never an error a call as written would not
     raise."""
-    if seen.peak is None and not FORCE:
+    if seen.peak is None:
         # its pass was observed inside another's: a later call may be
         recorder.gap = "its calls' working memory is not measured"
         _note(recorder, "building", recorder.gap)
         return _EAGER
-    if seen.hosted and not FORCE:
+    if seen.hosted:
         # The graph rung sits above the host rung: a call that had no room for a split's whole
         # on the card has none for a pool holding it. A later call at the card rung records.
         recorder.gap = _HOSTED
@@ -2091,21 +2133,21 @@ def _capture_call(
             recorder.codes[key] = "refused"
         _note(recorder, "refused", why)
         return _EAGER
-    if not FORCE and (why := _churning(recorder, key)):
+    if why := _churning(recorder, key):
         recorder.gap = why
         _note(recorder, "refused", why)
         return _EAGER
-    if not FORCE and _key_moved(recorder, key):
+    if _key_moved(recorder, key):
         recorder.gap = "its key moved since its last request's graphs: an idle period records it"
         _note(recorder, "deferred", recorder.gap)
         return _EAGER
-    if not FORCE and (why := _BUDGET.over(_capture_cost(recorder, seen))):
+    if why := _BUDGET.over(_capture_cost(recorder, seen)):
         recorder.gap = why
         _note(recorder, "deferred", why)
         return _EAGER
     # Admission before anything is made for a capture: a declined path leaves no capture streams
     # or library workspaces behind, which a capped card's weights would otherwise lose to.
-    if placed is not None and not FORCE:
+    if placed is not None:
         pool = _pool_need(module, leaves, seen.peak or 0, torch.cuda.current_device())
         if over := _over_card(torch.cuda.current_device(), placed, recorder, pool):
             with recorder.lock:
@@ -2215,7 +2257,7 @@ def _capture_call(
         recorder.capture_ms += took
         _BUDGET.spend(took - max(seen.host_ms, seen.device_ms() or 0.0))  # past the call served
         recording.writes, replayed.saved, replayed.wrote, replayed.inputs = [], [], [], []
-        if not (FORCE or AUDIT):  # an audit sets its replays beside them (`_Audit`)
+        if not AUDIT:  # an audit sets its replays beside them (`_Audit`)
             recording.ops, recording.levels = [], {}
         if not kept:
             with recorder.lock:
@@ -2320,6 +2362,7 @@ def _capture_verified(
             owner.using(),
             recorder.lock,
             request_path.known("cozy_runtime.graphs._record"),
+            _fallback(),
         ):
             if recorder.landed != LANDED[0] or (
                 recorder.binding is not None and not recorder.binding.valid()
@@ -2384,8 +2427,8 @@ def _capture_verified(
             found = (entry, out, replayed)
             return found
     except Exception as exc:
-        if isinstance(exc, observe.HostRead):
-            raise  # its call as written runs first, then it records again (`_capture_call`)
+        if isinstance(exc, observe.HostRead | _CaptureEscape):
+            raise  # HostRead runs as written first; _CaptureEscape never hides corruption
         if isinstance(exc, Building | StaleBinding):
             _note(recorder, "building", str(exc))
             return None  # a kernel still building, or its weights left: a later call
@@ -2591,10 +2634,13 @@ def _reader(torch: ModuleType) -> Callable[[Module, str], object]:
 
 def _holds(recorder: _Recorder, entry: _Recording) -> bool:
     """Whether every module attribute `entry`'s capture read still has its value: checked again
-    only when an attribute was set on the region's modules since it last held."""
+    only when an attribute was set on the region's modules since it last held. A module that has
+    died (a copy its call made) holds: nothing can set an attribute on it."""
     if entry.guarded == recorder.generation:
         return True
-    for module, name, value, plain in entry.reads:
+    for ref, name, value, plain in entry.reads:
+        if (module := ref()) is None:
+            continue
         now = module.__dict__.get(name, _MISSING)
         if now is value or (plain and type(now) is type(value) and now == value):
             continue
@@ -3040,7 +3086,10 @@ def _capture_pending(pending: _Pending) -> bool:
         except Building:
             return False  # a cold probe postpones capture without consuming the signature
         except Exception as exc:  # the signature runs as written; the period goes on
-            if isinstance(exc, Yielded) or fault(exc) in (Fault.STICKY, Fault.DEVICE):
+            if isinstance(exc, Yielded | _CaptureEscape) or fault(exc) in (
+                Fault.STICKY,
+                Fault.DEVICE,
+            ):
                 raise
             why = f"{type(exc).__name__}: {exc}"[:300]
             if is_capacity(exc):
@@ -3087,7 +3136,7 @@ def _record(
         if placed is not None and not placed[0].graph_accounted():
             _failed(module, recorder, key, "driver/context memory is unmeasured", idle=True)
             return True
-        if placed is not None and not FORCE:
+        if placed is not None:
             # Before its weights or warm-up take room: a pool known not to fit beside them
             seen = recorder.seen.get(key)
             last = seen.peak if seen is not None and seen.peak is not None else 0
@@ -3099,6 +3148,7 @@ def _record(
         with ExitStack() as entered:
             entered.enter_context(scope)
             entered.enter_context(lease)
+            entered.enter_context(_fallback())
             stage = "its warm-up"
             # Its weights are inputs, checked by identity and version: a copy of each held
             # beside them took the room a capped card's warm-up needed (SDXL at 6 GiB).
@@ -3140,7 +3190,7 @@ def _record(
                 if not peak:
                     recorder.idle_failed[key] = "its warm-up's working memory was not measured"
                     return True
-                if _made() != made and not FORCE:
+                if _made() != made:
                     return _short(module, recorder, key, _HOSTED, idle=True)
                 IDLE.check()
                 stage = "its capture"
@@ -3161,7 +3211,7 @@ def _record(
                     )
                     _failed(module, recorder, key, differs, "replay_mismatch", idle=True)
                     return True
-                if not (FORCE or AUDIT):  # an audit sets its replays beside them (`_Audit`)
+                if not AUDIT:  # an audit sets its replays beside them (`_Audit`)
                     entry.ops, entry.levels = [], {}
                 if not _faster(torch, recorder, key, entry, inputs):
                     return True
@@ -3243,7 +3293,11 @@ def _build(
 
     retained = residency.kept_ranges()
 
+    captured = False
+
     def step() -> None:
+        nonlocal captured
+        captured = True
         try:
             statics.extend(_static(torch, v) if isinstance(v, _Leaf) else None for v in layout)
             sargs, skwargs = _arguments(torch, spec, layout, statics)
@@ -3259,25 +3313,64 @@ def _build(
         except BaseException:  # a short capture's go before it runs again
             statics.clear()
             outputs.clear()
+            observed.clear()
+            reads.clear()
             raise
+
+    def discard() -> None:
+        nonlocal captured
+        statics.clear()
+        outputs.clear()
+        observed.clear()
+        reads.clear()
+        state.restore()
+        if captured:
+            captured = False
+            _check_capture_escaped(module, pool, owner.device)
+
+    def on_retry() -> None:
+        nonlocal captured
+        statics.clear()
+        outputs.clear()
+        observed.clear()
+        reads.clear()
+        state.revert()
+        if captured:
+            captured = False
+            _check_capture_escaped(module, pool, owner.device)
 
     _as_written()
     host = _hosted(torch, recorder, module)
     fits = _fits(module, recorder, owner.device, placed, layout) if placed is not None else None
     try:
         graph, why = capture(
-            torch, step, pool, owner, reserve, alone=not recorder.recordings, fits=fits
+            torch,
+            step,
+            pool,
+            owner,
+            reserve,
+            alone=not recorder.recordings,
+            fits=fits,
+            on_retry=on_retry,
         )
     except observe.HostRead as read:
+        unwind(read)  # the stopped capture's tensors leave its pool
+        discard()
         if answers is None:
             raise
         graph, why = None, f"it reads a value from the device its call as written didn't ({read})"
-        unwind(read)  # the stopped capture's tensors leave its pool
+    except BaseException as exc:
+        if not isinstance(exc, _CaptureEscape) and fault(exc) not in (Fault.STICKY, Fault.DEVICE):
+            unwind(exc)
+            discard()
+        raise
     unanswered = observed[0].unanswered if observed else ""
     if graph is not None and unanswered and answers is None:
         graph.reset()  # a library caught its `HostRead` and went on
+        discard()
         raise observe.HostRead(unanswered)
     if graph is None:
+        discard()
         _failed(module, recorder, key, why, idle=idle)
         return None
     if placed is not None and (pool_key := _pool_key(module, layout, owner.device)):
@@ -3288,7 +3381,7 @@ def _build(
         # Its Python changed host state as it ran (a cache it fills, a counter): a replay
         # would skip that. Only state it reads and leaves alone is safe to freeze.
         graph.reset()
-        state.restore()
+        discard()
         why = f"its forward changes host state as it runs: {moved}"
         (recorder.idle_failed if idle else recorder.judged)[key] = recorder.gap = why
         if not idle:
@@ -3297,12 +3390,14 @@ def _build(
         return None
     if changed := state.restore():
         graph.reset()
+        discard()
         recorder.judged[key] = recorder.gap = f"recording it changed the model's state: {changed}"
         recorder.codes[key] = "refused"
         _note(recorder, "refused", recorder.gap)
         return None
     if not _clonable(torch, outputs[0]):
         graph.reset()
+        discard()
         _failed(module, recorder, key, "captured output is not a tensor tree", None, idle=idle)
         return None
     seen = observed[0]
@@ -3313,14 +3408,33 @@ def _build(
     )
     if why:
         graph.reset()
+        discard()
         (recorder.idle_failed if idle else recorder.judged)[key] = recorder.gap = why
         if not idle:
             recorder.codes[key] = "refused"
             _note(recorder, "refused", why)
         return None
+    held = [t for t in statics if t is not None]
+    held += [
+        t for t in torch.utils._pytree.tree_leaves(outputs[0]) if isinstance(t, torch.Tensor)
+    ]
+    held += seen.read
+    held += [base for t in held if (base := t._base) is not None]
+    try:
+        _check_capture_escaped(module, pool, owner.device, held)
+    except _CaptureEscape:
+        graph.reset()
+        statics.clear()
+        outputs.clear()
+        observed.clear()
+        reads.clear()
+        raise
     entry = _Recording(torch, graph, pool, statics, outputs[0], key, served, owner, seen)
     entry.overlays = overlays
-    entry.reads = tuple(reads)
+    entry.reads = tuple(
+        (weakref.ref(module), name, value, plain) for module, name, value, plain in reads
+    )
+    reads.clear()
     return entry
 
 
@@ -3470,23 +3584,30 @@ def _alike(a: object, b: object, depth: int = 0) -> bool:
 
 
 def _shallow(
-    torch: ModuleType, value: object, depth: int = 0, room: list[int] | None = None
+    torch: ModuleType,
+    value: object,
+    depth: int = 0,
+    room: list[int] | None = None,
+    seen: set[int] | None = None,
 ) -> object:
     """A host value as a key part, by what a forward can decide or read from it: plain values
     and numbers by value (a numpy scalar, a small array, a `slice`); a CUDA tensor by its
     address and layout (a graph reads that address), a small host tensor by its values; a
-    function by its code, the object it is bound to and its closure; an object by its type and
-    fields, a small container by its items, both two levels down. Past that an object is keyed
-    by what it is (`_one`: its own number, never an address another object can take), and a
-    list, tuple or dict, which has no such number, by its items while `_ROOM` values hold them
-    all: one longer or deeper is `_Unkeyed`, and its call runs as written. A host decision this
-    misses, the capture's check or a later call catches."""
+    module by what it is (`_State` and `_reading` track its attributes); a function by its code,
+    the object it is bound to and its closure; any other object by its type and fields and a
+    container by its items while `_ROOM` values hold them all: one longer, deeper or cyclic is
+    `_Unkeyed`, and its call runs as written (never silently collapsing a nested mutable object
+    like a `DynamicCache` layer into its identity: var-039)."""
     if type(value) in _PLAIN or isinstance(value, torch.dtype | torch.device):
         return value
     if depth > _DEEP:  # a closure that holds itself, a container in itself
         raise _Unkeyed(f"a {type(value).__name__} nested past {_DEEP} levels")
     if room is None:
         room = [_ROOM]
+    if seen is None:
+        seen = set()
+    if isinstance(value, torch.nn.Module):
+        return (type(value), _one(value))
     if isinstance(value, torch.Tensor):
         try:
             layout = (tuple(value.shape), value.stride(), value.dtype)
@@ -3526,42 +3647,58 @@ def _shallow(
         # in it.
         return (type(value), _one(value))
     if isinstance(value, enum.Enum):
-        return (type(value), value.name, _shallow(torch, value.value, depth + 1, room))
+        return (type(value), value.name, _shallow(torch, value.value, depth + 1, room, seen))
     if isinstance(value, slice):
         return (
             slice,
-            _shallow(torch, value.start, depth + 1, room),
-            _shallow(torch, value.stop, depth + 1, room),
-            _shallow(torch, value.step, depth + 1, room),
+            _shallow(torch, value.start, depth + 1, room, seen),
+            _shallow(torch, value.stop, depth + 1, room, seen),
+            _shallow(torch, value.step, depth + 1, room, seen),
         )
     if isinstance(value, range):
         return (range, value.start, value.stop, value.step)
+    at = id(value)
+    if at in seen:
+        raise _Unkeyed(f"a cyclic {type(value).__name__}")
     if isinstance(value, functools.partial):
-        return (
-            "partial",
-            _shallow(torch, value.func, depth + 1, room),
-            tuple(_shallow(torch, a, depth + 1, room) for a in value.args),
-            tuple(
-                (k, _shallow(torch, v, depth + 1, room)) for k, v in sorted(value.keywords.items())
-            ),
-        )
+        seen.add(at)
+        try:
+            return (
+                "partial",
+                _shallow(torch, value.func, depth + 1, room, seen),
+                tuple(_shallow(torch, a, depth + 1, room, seen) for a in value.args),
+                tuple(
+                    (k, _shallow(torch, v, depth + 1, room, seen))
+                    for k, v in sorted(value.keywords.items())
+                ),
+            )
+        finally:
+            seen.discard(at)
     function = getattr(value, "__func__", value)
     code = getattr(function, "__code__", None)
     if code is not None:
         cells = getattr(function, "__closure__", None) or ()
         to = getattr(value, "__self__", None)
-        bound: object = None
-        if to is not None:
-            # The object it is bound to by what it is; one with no number of its own (a slotted
-            # object), by its fields.
-            its = _same(to)
-            bound = its if its is not None else _shallow(torch, to, depth + 1, room)
-        return (
-            "function",
-            _one(code),
-            bound,
-            tuple(_shallow(torch, c.cell_contents, depth + 1, room) for c in cells if _filled(c)),
-        )
+        seen.add(at)
+        try:
+            bound: object = None
+            if to is not None:
+                # The object it is bound to by what it is; one with no number of its own (a slotted
+                # object), by its fields.
+                its = _same(to)
+                bound = its if its is not None else _shallow(torch, to, depth + 1, room, seen)
+            return (
+                "function",
+                _one(code),
+                bound,
+                tuple(
+                    _shallow(torch, c.cell_contents, depth + 1, room, seen)
+                    for c in cells
+                    if _filled(c)
+                ),
+            )
+        finally:
+            seen.discard(at)
     owner = getattr(value, "__self__", None)
     named = getattr(value, "__name__", None)
     if owner is not None and isinstance(named, str) and callable(value):
@@ -3570,30 +3707,51 @@ def _shallow(
         return (
             "method",
             named,
-            number if number is not None else _shallow(torch, owner, depth + 1, room),
+            number if number is not None else _shallow(torch, owner, depth + 1, room, seen),
         )
     if isinstance(value, set | frozenset):
         return (type(value), _one(value), len(value))
     if isinstance(value, list | tuple | dict):
         if depth > 1 or len(value) > _SHALLOW_ITEMS:
             _spend(room, len(value), value)
-        items = value.items() if isinstance(value, dict) else enumerate(value)
-        return (type(value), tuple((k, _shallow(torch, v, depth + 1, room)) for k, v in items))
-    if depth > 1 and (own := _same(value)) is not None:
-        return (type(value), own)
-    fields = getattr(value, "__dict__", None)
-    if fields is None:
-        slots = getattr(type(value), "__slots__", ())
-        slots = (slots,) if isinstance(slots, str) else slots
-        fields = {n: getattr(value, n) for n in slots if hasattr(value, n)}
+        seen.add(at)
+        try:
+            items = value.items() if isinstance(value, dict) else enumerate(value)
+            return (
+                type(value),
+                tuple((k, _shallow(torch, v, depth + 1, room, seen)) for k, v in items),
+            )
+        finally:
+            seen.discard(at)
+    raw = getattr(value, "__dict__", None)
+    fields: dict[str, object] = dict(raw) if raw else {}
+    for cls in type(value).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            attr = (
+                f"_{cls.__name__.lstrip('_')}{slot}"
+                if slot.startswith("__") and not slot.endswith("__")
+                else slot
+            )
+            if attr not in fields and hasattr(value, attr):
+                fields[attr] = getattr(value, attr)
     if not fields:  # nothing to read: what it is
         return (type(value), _one(value))
-    if depth > 1:
+    if depth > 1 or len(fields) > _SHALLOW_ITEMS:
         _spend(room, len(fields), value)
-    return (
-        type(value),
-        tuple((n, _shallow(torch, v, depth + 1, room)) for n, v in sorted(fields.items())),
-    )
+    seen.add(at)
+    try:
+        return (
+            type(value),
+            tuple(
+                (n, _shallow(torch, v, depth + 1, room, seen))
+                for n, v in sorted(fields.items())
+            ),
+        )
+    finally:
+        seen.discard(at)
 
 
 #: the items a container (or a host tensor) may hold for `_shallow` to key each within two
@@ -3821,68 +3979,72 @@ class _State:
         self.rng = torch.random.get_rng_state(), torch.cuda.get_rng_state()
         self.changed: str | None = None
 
+    def revert(self) -> set[str]:
+        """Put every guarded module attribute, buffer and RNG back; return what had changed."""
+        changed = set()
+        for module, plain in zip(self.modules, self.plain, strict=True):
+            for name, value in plain.items():
+                if vars(module).get(name, _EAGER) != value:
+                    changed.add(name)
+                    vars(module)[name] = value
+        for module, name, value, items in self.kept:
+            now = vars(module).get(name, _MISSING)
+            if now is not value:
+                # A tensor it bound is the recording's (in a capture, never computed): put
+                # back, and no more. A forward that binds one each call (a weight norm's
+                # weight, a cache it only writes) keeps its graphs: one that reads what an
+                # earlier call bound is held by its read guard on that object.
+                vars(module)[name] = value
+                if items is not None and not _alike(value, now):
+                    changed.add(name)
+            if items is not None and not _alike(items, _items(value)):
+                changed.add(name)
+                if isinstance(value, list):
+                    value[:] = cast("list[object]", items)
+                else:
+                    mapping = cast("dict[object, object]", value)
+                    mapping.clear()
+                    mapping.update(cast("dict[object, object]", items))
+        for module, names in zip(self.modules, self.names, strict=True):
+            for name in [n for n in vars(module) if n not in names]:
+                if name in _INTERNAL or name.startswith("_cozy"):
+                    continue  # the Runtime's own (a cut's mark), not the forward's
+                added = vars(module)[name]
+                if type(added) in _PLAIN or _guarded(self.torch, name, added):
+                    del vars(module)[name]  # an attribute its Python added
+                    if not isinstance(added, self.torch.Tensor):
+                        changed.add(name)
+        for table, name, tensor, version, saved, geometry in self.immutable:
+            current = (
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                tensor.dtype,
+                tensor.device,
+                tensor.storage_offset(),
+                tensor.data_ptr(),
+            )
+            if (
+                table.get(name) is not tensor
+                or tensor._version != version
+                or current != geometry
+            ):
+                changed.add(name)
+                if current != geometry:
+                    tensor.data = saved
+                table[name] = tensor
+        for name, tensor, version, kept in self.buffers:
+            if tensor._version != version:
+                changed.add(name)
+                if kept is not None:
+                    tensor.copy_(kept)
+        self.torch.random.set_rng_state(self.rng[0])
+        self.torch.cuda.set_rng_state(self.rng[1])
+        return changed
+
     def restore(self) -> str:
         """Everything put back; the names that had changed ("" when none)."""
         if self.changed is None:
-            changed = set()
-            for module, plain in zip(self.modules, self.plain, strict=True):
-                for name, value in plain.items():
-                    if vars(module).get(name, _EAGER) != value:
-                        changed.add(name)
-                        vars(module)[name] = value
-            for module, name, value, items in self.kept:
-                now = vars(module).get(name, _MISSING)
-                if now is not value:
-                    # A tensor it bound is the recording's (in a capture, never computed): put
-                    # back, and no more. A forward that binds one each call (a weight norm's
-                    # weight, a cache it only writes) keeps its graphs: one that reads what an
-                    # earlier call bound is held by its read guard on that object.
-                    vars(module)[name] = value
-                    if items is not None and not _alike(value, now):
-                        changed.add(name)
-                if items is not None and not _alike(items, _items(value)):
-                    changed.add(name)
-                    if isinstance(value, list):
-                        value[:] = cast("list[object]", items)
-                    else:
-                        mapping = cast("dict[object, object]", value)
-                        mapping.clear()
-                        mapping.update(cast("dict[object, object]", items))
-            for module, names in zip(self.modules, self.names, strict=True):
-                for name in [n for n in vars(module) if n not in names]:
-                    if name in _INTERNAL or name.startswith("_cozy"):
-                        continue  # the Runtime's own (a cut's mark), not the forward's
-                    added = vars(module)[name]
-                    if type(added) in _PLAIN or _guarded(self.torch, name, added):
-                        del vars(module)[name]  # an attribute its Python added
-                        if not isinstance(added, self.torch.Tensor):
-                            changed.add(name)
-            for table, name, tensor, version, saved, geometry in self.immutable:
-                current = (
-                    tuple(tensor.shape),
-                    tuple(tensor.stride()),
-                    tensor.dtype,
-                    tensor.device,
-                    tensor.storage_offset(),
-                    tensor.data_ptr(),
-                )
-                if (
-                    table.get(name) is not tensor
-                    or tensor._version != version
-                    or current != geometry
-                ):
-                    changed.add(name)
-                    if current != geometry:
-                        tensor.data = saved
-                    table[name] = tensor
-            for name, tensor, version, kept in self.buffers:
-                if tensor._version != version:
-                    changed.add(name)
-                    if kept is not None:
-                        tensor.copy_(kept)
-            self.torch.random.set_rng_state(self.rng[0])
-            self.torch.cuda.set_rng_state(self.rng[1])
-            self.changed = ", ".join(sorted(changed))
+            self.changed = ", ".join(sorted(self.revert()))
         return self.changed
 
 

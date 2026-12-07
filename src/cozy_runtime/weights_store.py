@@ -29,6 +29,7 @@ from tensorfs import raw
 from cozy_runtime import canonical_json
 from cozy_runtime.author._artifacts import ModelArtifact
 from cozy_runtime.author._errors import CapabilityError
+from cozy_runtime.internal.encoding import ggml_types
 
 if TYPE_CHECKING:
     from tensorfs._ext import ConfigInput, MetadataInput
@@ -262,8 +263,7 @@ class Output:
             if self.done is not None
             else tensorfs.Writer(
                 base=derivation.base,
-                # Published TensorFS 0.24 names its model-identity keyword repo_id.
-                repo_id=derived_model_id(transaction),
+                model_id=derived_model_id(transaction),
                 lane=slot,
                 resume=transaction.removeprefix("sha256:"),
                 cache_dir=store,
@@ -527,6 +527,8 @@ class Output:
                         + columns * 4
                         + (rows + columns) * 32 * 2
                     )
+                case scheme if scheme in ggml_types.WRITTEN:
+                    required += ggml_types.nbytes(scheme, rows, columns)
                 case _:
                     raise CapabilityError("unsupported native quantizer", code="quantization_plan")
         self._spend(required)

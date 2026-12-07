@@ -148,6 +148,10 @@ class Outcome:
     #: carries it, and a message alone ("CalledProcessError: … exit status 1") has already
     #: cost a rented-pod round trip that the frames under it would have answered.
     traceback: str = ""
+    #: The failure was the collective layer's own error (torch's `DistBackendError`), told by its
+    #: type: after its group's interrupt it is that GPU's call ending (`Executor._ended`). An
+    #: observation the wire never carries.
+    collective: bool = False
 
 
 #: Tail bound on `Outcome.traceback`. The innermost frames and the exception line are at
@@ -219,6 +223,14 @@ class Fault(Enum):
     OTHER = "other"
 
 
+class CudaStatusError(RuntimeError):
+    """A CUDA status reported through a native binding without a typed exception."""
+
+    def __init__(self, error_code: int, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
 #: cudaErrorMemoryAllocation
 _CUDA_OOM = 2
 #: cudaError_t stream-capture codes: an operation the graph being recorded cannot hold.
@@ -238,10 +250,12 @@ _ALLOC_FAILED = (
 )
 #: NCCL reports the CUDA code its own allocation returned.
 _NCCL_OOM = "Cuda failure 2 'out of memory'"
+#: Triton's launcher, which prints CUDA's out-of-memory code by its name.
+_TRITON_OOM = "Triton Error [CUDA]: out of memory"
 #: The libraries that give no code, by their message's prefix: Triton's launcher, and torch's
 #: MPS allocator (a pool past its limit, and one buffer larger than Metal allows).
 _OOM_PREFIXES = (
-    "Triton Error [CUDA]: out of memory",
+    _TRITON_OOM,
     "MPS backend out of memory",
     "Invalid buffer size",
 )
@@ -254,6 +268,10 @@ def fault(exc: BaseException) -> Fault:
     launch, MPS's allocator), NCCL's `DistBackendError` (out of memory by the CUDA code it
     reports, else a device error), varena's `Exhausted` and device errors (out of memory
     by their CUDA code), and TensorFS's `DeviceMemoryError`."""
+    if isinstance(exc, CudaStatusError):
+        if exc.error_code == _CUDA_OOM:
+            return Fault.OOM
+        return Fault.STICKY if exc.error_code in _STICKY else Fault.DEVICE
     kind, module = type(exc).__name__, type(exc).__module__
     if module.partition(".")[0] == "torch":
         if kind == "OutOfMemoryError":
@@ -263,7 +281,7 @@ def fault(exc: BaseException) -> Fault:
             if code == _CUDA_OOM:
                 return Fault.OOM
             return Fault.STICKY if code in _STICKY else Fault.DEVICE
-        if kind == "DistBackendError":
+        if _collective(exc):
             return Fault.OOM if _NCCL_OOM in str(exc) else Fault.DEVICE
     if module.partition(".")[0] == "tensorfs" and getattr(exc, "code", "") == "device_memory":
         return Fault.OOM  # a TensorFS CUDA call out of GPU memory (`tensorfs.DeviceMemoryError`)
@@ -282,6 +300,29 @@ def fault(exc: BaseException) -> Fault:
         if text.startswith(_OOM_PREFIXES) or any(status in text for status in _ALLOC_FAILED):
             return Fault.OOM
     return Fault.OTHER
+
+
+def outside_books(exc: BaseException) -> bool:
+    """The driver or a CUDA library refused its own device allocation, which varena never saw,
+    by its out-of-memory code: CUDA's (a kernel's code at its first launch, local memory), a
+    library's alloc-failed status, Triton's launch. Not varena's refusal (`OutOfMemoryError`),
+    and not a collective's: one GPU running it again alone would wait for the others. A status a
+    real bug also returns (`CUFFT_INTERNAL_ERROR`, cuDNN finding no engine) is none (var-040)."""
+    kind, module = type(exc).__name__, type(exc).__module__
+    if module.partition(".")[0] == "torch" and kind == "AcceleratorError":
+        return getattr(exc, "error_code", None) == _CUDA_OOM
+    if not isinstance(exc, RuntimeError) or kind == "OutOfMemoryError" or _collective(exc):
+        return False
+    text = str(exc)
+    return text.startswith(_TRITON_OOM) or any(status in text for status in _ALLOC_FAILED)
+
+
+def _collective(exc: BaseException) -> bool:
+    """torch's `DistBackendError`: a collective's backend (NCCL, gloo) failed or was aborted."""
+    return (
+        type(exc).__name__ == "DistBackendError"
+        and type(exc).__module__.partition(".")[0] == "torch"
+    )
 
 
 def is_capacity(exc: BaseException) -> bool:
@@ -341,7 +382,9 @@ def classify(exc: BaseException | None) -> Outcome:
         return Outcome("failed", "runtime", MEMORY_EXHAUSTED, str(exc)[:400], (), _trace(exc))
     if found in (Fault.STICKY, Fault.DEVICE):
         text = f"{type(exc).__name__}: {exc}"[:400]
-        return Outcome("failed", "runtime", DEVICE_FAULT, text, (), _trace(exc))
+        return Outcome(
+            "failed", "runtime", DEVICE_FAULT, text, (), _trace(exc), collective=_collective(exc)
+        )
     if type(exc).__module__.partition(".")[0] == "tensorfs" and hasattr(exc, "sticky"):
         return Outcome("failed", "runtime", "memory_error", str(exc)[:400], (), _trace(exc))
     return Outcome(
