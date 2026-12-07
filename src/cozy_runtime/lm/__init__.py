@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from cozy_runtime.author._model import Residency, WarningRow
     from cozy_runtime.graphs.domain import Domain
     from cozy_runtime.internal.execution import sizing
+    from cozy_runtime.internal.execution.catch import Forward
     from cozy_runtime.internal.residency import Binding, Region
 
 try:
@@ -1723,7 +1724,7 @@ class _Cut:
     def __init__(
         self,
         decoder: torch.nn.Module,
-        forward: Callable[..., object],
+        forward: Forward,
         kwargs: Mapping[str, object],
         cache: Cache,
         shape: tuple[int, int],
@@ -1788,7 +1789,7 @@ class _Cut:
 
 
 def _through(
-    forward: Callable[..., object],
+    forward: Forward,
     kwargs: Mapping[str, object],
     shape: tuple[int, int],
     piece: int,
@@ -1806,6 +1807,16 @@ def _through(
         end = min(at + piece, length)
         out = cast("MutableMapping[str, object]", forward(**_window(kwargs, at, end)))
         hidden = cast("torch.Tensor", out[next(iter(out))])  # a model output's first, `out[0]`
+        if (
+            states is not None
+            and at == 0
+            and (
+                states.shape[2:] != hidden.shape[2:]
+                or states.dtype != hidden.dtype
+                or states.device != hidden.device
+            )
+        ):
+            states = over = None
         if states is None:
             states = hidden.new_empty((rows, length, *hidden.shape[2:]))
         if over is not None and wrote is not None:
@@ -1823,7 +1834,10 @@ _POSITIONS = ("position_ids", "cache_position")
 
 
 def _window(
-    kwargs: Mapping[str, object], at: int, end: int, rows: slice | None = None
+    kwargs: Mapping[str, object],
+    at: int,
+    end: int,
+    rows: slice[int | None, int | None, int | None] | None = None,
 ) -> dict[str, object]:
     """A decoder call's inputs for its tokens [at, end) (and only `rows` of its rows): each
     per-token tensor's and position's, and the mask over every key to `end`."""
@@ -1841,7 +1855,7 @@ def _window(
 
 def _probe(
     decoder: torch.nn.Module,
-    forward: Callable[..., object],
+    forward: Forward,
     kwargs: Mapping[str, object],
     unit: int,
 ) -> tuple[bool, str]:
@@ -1895,11 +1909,11 @@ def _apart(
         for name, value in whole.items()
         if not isinstance(value, Cache)
     ]
-    for i, (a, b) in enumerate(zip(caches[0].layers, caches[1].layers, strict=True)):
-        pairs.append((f"cache layer {i}", i + 1, vars(a), vars(b)))
+    for i, (layer_a, layer_b) in enumerate(zip(caches[0].layers, caches[1].layers, strict=True)):
+        pairs.append((f"cache layer {i}", i + 1, vars(layer_a), vars(layer_b)))
     worst, at = 0.0, "nothing"
-    for where, deep, a, b in pairs:
-        got, want = _leaves(b), _leaves(a)
+    for where, deep, want_obj, got_obj in pairs:
+        got, want = _leaves(got_obj), _leaves(want_obj)
         off = max(map(partial(_off, depth=deep, dtype=dtype), got, want), default=0.0)
         if len(got) != len(want):
             off = math.inf
@@ -1935,8 +1949,10 @@ def _off(got: torch.Tensor, want: torch.Tensor, *, depth: int, dtype: torch.dtyp
     rows = (-1, int(want.shape[-1])) if want.dim() else (1, 1)
     x, y = got.reshape(rows).float(), want.reshape(rows).float()
     scale = y.abs() + y.square().mean(-1, keepdim=True).sqrt()
-    off = ((x - y).abs() / (math.sqrt(eps * math.sqrt(depth)) * scale)).masked_fill(x == y, 0)
-    return float(off.nan_to_num(nan=math.inf).max())
+    off = ((x - y).abs() / (math.sqrt(eps * math.sqrt(max(depth, 1))) * scale)).masked_fill(
+        x == y, 0
+    )
+    return float(off.nan_to_num(nan=math.inf, posinf=math.inf).max())
 
 
 def _kind(kwargs: Mapping[str, object]) -> tuple[tuple[str, int], ...]:
@@ -2111,7 +2127,11 @@ def _cuttable(kwargs: Mapping[str, object], shape: tuple[int, int], config: obje
     def sliced(name: str, value: object) -> bool:
         if isinstance(value, torch.Tensor):
             if name in _POSITIONS:
-                return value.dim() > 0 and int(value.shape[-1]) == shape[1]
+                return (
+                    value.dim() > 0
+                    and int(value.shape[-1]) == shape[1]
+                    and (value.dim() == 1 or int(value.shape[-2]) in (1, shape[0]))
+                )
             return tuple(value.shape[:2]) == shape
         return isinstance(value, Cache) or _plain(value)
 
@@ -2120,6 +2140,7 @@ def _cuttable(kwargs: Mapping[str, object], shape: tuple[int, int], config: obje
     unpadded = mask is None or (flat and bool(cast("torch.Tensor", mask).all()))
     return (
         said("return_dict") is not False
+        and said("use_cache") is not False
         and not said("output_hidden_states")
         and not said("output_attentions")
         and unpadded
