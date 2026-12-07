@@ -262,6 +262,16 @@ def _cheaper[T](run: Callable[[int], T], level: int, finer: bool) -> T:
     return run(level)
 
 
+def library[T](run: Callable[[], T]) -> T:
+    """A pure library op outside a cut (`_conv_bands` on one unit, a fused conv's eager path):
+    first leaves a refusal to the library's own smaller plan (`fallback`), and runs again for
+    varena's last resort only if one escapes."""
+    request = CURRENT.get()
+    if request is None or not request.memory.cuda or _capturing():
+        return run()
+    return _attempt(lambda _: run(), 0, False, True, request.memory.device.index or 0)
+
+
 def select(
     device: int,
     key: str,
@@ -354,7 +364,12 @@ def cut[T](
     checkpoint()
     request = CURRENT.get()
     native = request is not None and request.memory.cuda
-    if not (native or _capturing()) or small(need):
+    if not (native or _capturing()):
+        return run(0)
+    if small(need):
+        if native and not _capturing():
+            assert request is not None
+            return _attempt(run, 0, False, pure, request.memory.device.index or 0)
         return run(0)
     menu = tuple(
         (str(level), row) for level, row in enumerate(useful([need(n) for n in range(finest + 1)]))
