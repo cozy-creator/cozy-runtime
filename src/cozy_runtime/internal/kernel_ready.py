@@ -235,8 +235,9 @@ def ready[T](name: str, opener: Opener[T] | None = None) -> T | None:
                 value = opener(False)
         except Yielded:  # an idle job's: no verdict, and the next ask opens it
             with _LOCK:
-                if _SLOTS.get(name) is slot:
+                if _SLOTS.get(name) is slot and slot.state == "opening":
                     del _SLOTS[name]
+                    LANDED[0] += 1
             raise
         except Exception as exc:
             _ended(name, slot, exc)
@@ -306,6 +307,7 @@ def wait[T](name: str, opener: Opener[T]) -> T:
             with _LOCK:
                 if _SLOTS.get(name) is slot and slot.state == "opening":
                     _SLOTS.pop(name)
+                    LANDED[0] += 1
         raise
     with _LOCK:  # its slot may be gone (another opener failed): this verified kernel serves then
         current = _SLOTS.setdefault(name, _Slot("opening"))
@@ -352,6 +354,7 @@ def _ended(name: str, slot: _Slot, exc: Exception) -> None:
         if is_capacity(exc):
             if slot.state == "opening":
                 _SLOTS.pop(name)
+                LANDED[0] += 1
             return
         LANDED[0] += slot.state != "failed"
         slot.state, slot.error = "failed", exc
@@ -451,5 +454,5 @@ def _shared(name: str) -> str:
 
 def epoch() -> int:
     """How many times what a call serves in this process changed: a kernel began or stopped
-    serving, or a build ended failed."""
+    serving, a build ended failed, or an opening aborted without a verdict."""
     return LANDED[0]
