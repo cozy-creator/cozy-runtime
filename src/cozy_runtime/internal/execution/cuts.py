@@ -315,9 +315,11 @@ def _screened(forward: object) -> bool:
 
 
 def _own_elementwise(module: nn.Module) -> bool:
-    """An activation whoever wrote it: a module of no weights (`_layout` asks first) whose own
-    forward names nothing that mixes tokens (`_screened`), such as a gated split of the last axis,
-    one half's activation times the other. Its children are read as any others."""
+    """An activation whoever wrote it outside torch: a module of no weights (`_layout` asks first)
+    whose own forward names nothing that mixes tokens (`_screened`), such as a gated split of the
+    last axis, one half's activation times the other. Its children are read as any others."""
+    if type(module).__module__.startswith("torch."):
+        return False
     forward = type(module).forward
     if forward is nn.Module.forward or not _screened(forward):
         return False
