@@ -371,6 +371,7 @@ if TYPE_CHECKING:
         dilation: tuple[int, ...]
         groups: int
         _cozy_lone: tuple[int, int]
+        _cozy_lone_conv: Callable[[Tensor, Tensor, Tensor | None], Tensor]
         _cozy_eager: Callable[[Tensor, Tensor | None], Tensor]
 
     class _FusedConvBlock(nn.Module):
@@ -839,6 +840,7 @@ def _fused[M: nn.Module](cls: type[M], kind: str) -> type[M]:
             body["forward"] = _identity_forward
         elif kind == "lone-conv":
             body["forward"] = _lone_conv_forward
+            body["_cozy_lone_conv"] = _lone_conv
         elif kind == "nearest":
             body["forward"] = torch.nn.Upsample.forward
         elif kind == "causal-conv":
@@ -1132,19 +1134,23 @@ class LoneFrame:
     upsample: type[nn.Module] | None = None
 
 
-def _lone_conv_forward(self: _FusedConv, x: Tensor, cache_x: Tensor | None = None) -> Tensor:
-    if cache_x is not None or x.dim() != 5 or x.shape[2] != 1:
-        return self._cozy_eager(x, cache_x)
-    weight = self.weight if self.weight.dim() == 4 else self.weight[:, :, -1]
-    y = torch.nn.functional.conv2d(
-        x[:, :, 0],
+def _lone_conv(self: _FusedConv, x: Tensor, weight: Tensor, bias: Tensor | None) -> Tensor:
+    return torch.nn.functional.conv2d(
+        x,
         weight,
-        self.bias,
+        bias,
         self.stride[-2:],
         self._cozy_lone,
         self.dilation[-2:],
         self.groups,
     )
+
+
+def _lone_conv_forward(self: _FusedConv, x: Tensor, cache_x: Tensor | None = None) -> Tensor:
+    if cache_x is not None or x.dim() != 5 or x.shape[2] != 1:
+        return self._cozy_eager(x, cache_x)
+    weight = self.weight if self.weight.dim() == 4 else self.weight[:, :, -1]
+    y = self._cozy_lone_conv(x[:, :, 0], weight, self.bias)
     return y.unsqueeze(2)
 
 

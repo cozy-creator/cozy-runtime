@@ -87,6 +87,17 @@ def install(module: nn.Module) -> int:
         ):
             # The instance's own conv shadows its class's, with positional parameters.
             sub._conv_forward = _conv_bands(f"{path}:bands", sub, _conv_of(sub))  # type: ignore[method-assign,assignment]
+            lone = vars(sub).get("_cozy_lone")
+            if (
+                isinstance(lone, tuple)
+                and len(lone) == 2
+                and isinstance(lone[0], int)
+                and isinstance(lone[1], int)
+                and hasattr(type(sub), "_cozy_lone_conv")
+            ):
+                vars(sub)["_cozy_lone_conv"] = _conv_bands(
+                    f"{path}:bands", sub, _lone_of(sub), padding=(lone[0], lone[1])
+                )
             vars(sub)["_cozy_cut"] = True
             count += 1
         # A norm reduces each row alone: row pieces are the whole (v7 H3 13826 ran out in a DiT
@@ -126,13 +137,31 @@ type Conv = Callable[[Tensor, Tensor, Tensor | None], Tensor]
 type Convolution = nn.Conv2d | nn.Conv3d
 
 
+class _LoneConv(Protocol):
+    @staticmethod
+    def _cozy_lone_conv(
+        module: Convolution, x: Tensor, weight: Tensor, bias: Tensor | None
+    ) -> Tensor: ...
+
+
 def _conv_of(module: Convolution) -> Conv:
     """`module`'s class `_conv_forward` as it is at each call."""
     # Each conv class's `_conv_forward` takes its own instance, which `module` is.
     return lambda x, w, b: type(module)._conv_forward(module, x, w, b)  # type: ignore[arg-type]
 
 
-def _conv_bands(site: str, module: Convolution, conv: Conv) -> Conv:
+def _lone_of(module: Convolution) -> Conv:
+    """`module`'s class `_cozy_lone_conv` as it is at each call."""
+    return lambda x, w, b: cast("_LoneConv", type(module))._cozy_lone_conv(module, x, w, b)
+
+
+def _conv_bands(
+    site: str,
+    module: Convolution,
+    conv: Conv,
+    *,
+    padding: tuple[int, int] | None = None,
+) -> Conv:
     """A conv at the level the process keeps for `site`: whole at 0, else in bands of images, else
     (one image, ungrouped) of output channels, each band copied into its slice of the result.
     Measured on a GPU (tests/test_band_live_bytes.py): the band's workspace is what shrinks."""
@@ -149,22 +178,42 @@ def _conv_bands(site: str, module: Convolution, conv: Conv) -> Conv:
             or torch.is_grad_enabled()
             or type(module)._conv_forward not in (nn.Conv2d._conv_forward, nn.Conv3d._conv_forward)
         ):
+            if not torch.is_grad_enabled():
+                return catch.library(lambda: conv(x, weight, bias))
             return conv(x, weight, bias)
         run = functools.partial(_bands, conv, x, weight, bias, by_images, units)
-        need = levelled(units, _conv_need(module, x, units, by_images))
+        need = levelled(units, _conv_need(module, x, units, by_images, padding))
         return catch.cut(site, levels(units), need, run)
 
     return cut
 
 
-def _conv_need(module: Convolution, x: Tensor, units: int, by_images: bool) -> sizing.Per:
+def _conv_need(
+    module: Convolution,
+    x: Tensor,
+    units: int,
+    by_images: bool,
+    padding: tuple[int, int] | None = None,
+) -> sizing.Per:
     """A band's bytes: the whole output, held throughout; the band's output; and, where the conv
     pads by copying (a padding mode other than zeros), the band's padded input (an image band's
     images, or the whole input again for a channel band). cuDNN's workspace is left to allocator
     reclaim and the measured sample."""
-    dims, b = len(module.kernel_size), x.element_size()
+    dims, b = (2 if padding is not None else len(module.kernel_size)), x.element_size()
     spatial = [int(n) for n in x.shape[-dims:]]
-    if module.padding == "same":
+    if padding is not None:
+        sizes = [
+            (n + 2 * p - d * (k - 1) - 1) // s + 1
+            for n, p, d, k, s in zip(
+                spatial,
+                padding,
+                module.dilation[-dims:],
+                module.kernel_size[-dims:],
+                module.stride[-dims:],
+                strict=True,
+            )
+        ]
+    elif module.padding == "same":
         sizes = spatial
     else:
         # Neither "same" nor "valid": torch keeps a padding tuple.
@@ -177,7 +226,7 @@ def _conv_need(module: Convolution, x: Tensor, units: int, by_images: bool) -> s
         ]
     lead = math.prod(int(n) for n in x.shape[: -dims - 1])
     out = lead * module.out_channels * math.prod(sizes) * b
-    copied = module.padding_mode != "zeros"
+    copied = module.padding_mode != "zeros" and padding is None
     whole_in = x.numel() * b
 
     def piece(n: int) -> tuple[int, ...]:
