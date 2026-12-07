@@ -38,7 +38,6 @@ from cozy_runtime.internal.encoding.formats import (
     refuse,
 )
 from cozy_runtime.internal.encoding.leaves import (
-    GgmlNativeLeaf,
     Int8ConvRotConvLeaf,
     Int8ConvRotNativeLeaf,
     MicroScaledNativeLeaf,
@@ -267,7 +266,6 @@ def launch_providers() -> dict[str, tuple[Provider, ...]]:
         W4a8NativeLeaf,
         MicroScaledDequant,
         MicroScaledNativeLeaf,
-        GgmlNativeLeaf,
         ComfyDequant,
     )
     for build in builds:

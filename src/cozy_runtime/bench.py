@@ -119,15 +119,6 @@ def host_calibrate(payload: EmptyRequest, ctx: Context) -> Measured:
     return _run(gemm.calibrate)
 
 
-def ggml_batch_shapes(payload: EmptyRequest, ctx: Context) -> Measured:
-    """batch-shapes run as it first ran, raced on torch's default stream with no sync, beside the same cases settled:
-    whether the ggml path orders itself there (`internal/bench/ggml_ordered.py`, xs-213). Every raced row equals its
-    settled one where it does."""
-    from cozy_runtime.internal.bench import ggml_ordered
-
-    return _run(ggml_ordered.measure)
-
-
 def lm_opening_kernel(payload: EmptyRequest, ctx: Context) -> Measured:
     """cr-342's cell: a cold decode whose first steps meet a kernel still building completes, its first steps eager
     (`internal/bench/lm_opening.py`): a probe that takes 20 s is primed, then a small random-weight Qwen3.5 built in the

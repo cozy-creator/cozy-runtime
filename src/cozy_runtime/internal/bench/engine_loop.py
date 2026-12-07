@@ -4,7 +4,7 @@
   Segment launch of `STEPS` steps, against the same graph replayed from Python `STEPS` times; then a stop
   the host cannot know (a limit drawn on the device) and a ring the device laps.
 - `polled`: a slower segment whose ring the host reads at 10 Hz while the device writes it.
-- `attention`, `ggml`: the engine's paged attention and a ggml matmul captured into a body, each step's
+- `attention`: the engine's paged attention captured into a body, each step's
   output reported through the ring and held against the same steps run eagerly.
 - `copies`: whether the body's host-to-card copy can be moved, resized or disabled through the Segment's
   executable between launches (`Segment.set_copy`, `enable_copy`). It reports what the driver does.
@@ -18,7 +18,6 @@ import json
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
 import tensorfs.varena.torch as vt
@@ -28,7 +27,6 @@ from tensorfs import _ext
 from cozy_runtime._kernels import NO_ENGINE
 from cozy_runtime.engine.attention import HostTier, paged_attention
 from cozy_runtime.engine.kv import KvLayout
-from cozy_runtime.internal import ggml_linear
 
 if TYPE_CHECKING:
     from cozy_runtime._kernels import _engine
@@ -345,30 +343,6 @@ def _attention(wrong: list[str]) -> dict[str, JSON]:
     return row
 
 
-def _ggml(wrong: list[str]) -> dict[str, JSON]:
-    """One q8_0 linear, 4096 to 512, one row: MMVQ."""
-    deadline = time.monotonic() + 120
-    while (ops := ggml_linear.native(torch, 0)) is None:
-        if why := ggml_linear.why(0) or ggml_linear.carried(ggml_linear.capability(torch, 0)):
-            return {"served": False, "why": why}
-        if time.monotonic() > deadline:
-            return {"served": False, "why": "the card's ggml kernels were not verified in 120 s"}
-        time.sleep(0.1)
-    native: ModuleType = ops
-    scheme, n_out, k = "ggml.q8_0", 512, 4096
-    made = torch.Generator(device="cpu").manual_seed(213)
-    blocks = ggml_linear.encode(torch, scheme, torch.randn((n_out, k), generator=made).mul_(0.02)).to("cuda")
-    base = torch.randn((1, k), generator=made).to("cuda", torch.bfloat16)
-    x = torch.empty_like(base)
-
-    def compute(n: torch.Tensor) -> torch.Tensor:
-        x.copy_(base + n * 0.05)
-        return ggml_linear.matmul(native, torch, x, blocks, scheme, n_out)
-
-    row = _against_eager("ggml", compute, wrong)
-    return {"served": True, "kernel": ggml_linear.kernel(torch, 0, scheme, k, n_out, 1, blocks), **row}
-
-
 def _copies(wrong: list[str]) -> dict[str, JSON]:
     """A step holding every node kind a decode step does (`launcher.COVERED`): kernels, a copy of pinned
     host bytes to the card, a copy on the card and a memset; it fails where its body lacks one. The host
@@ -486,7 +460,7 @@ def measure(only: str = "") -> dict[str, JSON]:
                             "cuda": torch.version.cuda}  # fmt: skip
     wrong: list[str] = []
     sections: dict[str, Callable[[list[str]], dict[str, JSON]]] = {
-        "loop": _loop, "polled": _polled, "attention": _attention, "ggml": _ggml, "copies": _copies,
+        "loop": _loop, "polled": _polled, "attention": _attention, "copies": _copies,
         "replayed": _replayed,
     }  # fmt: skip
     if only:
