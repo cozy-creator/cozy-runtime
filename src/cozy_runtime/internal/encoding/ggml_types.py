@@ -1,5 +1,5 @@
 """ggml's block types (cozytensors spec §6, `ggml-common.h`): the one table every reader of a
-`ggml.*` tensor sizes it by, and ggml's own type ids for the ones it multiplies."""
+`ggml.*` tensor sizes it by, and ggml's own type ids for the ones TensorFS writes."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ STRUCTS = {
     "q2_0": (64, 18),
 }
 
-#: The schemes TensorFS writes (`ggml-ref/1`) and `_kernels._ggml` multiplies: ggml's type id.
+#: The schemes TensorFS writes (`ggml-ref/1`), keyed by ggml's type id.
 WRITTEN = {
     "ggml.q8_0": 8,
     "ggml.q5_0": 6,

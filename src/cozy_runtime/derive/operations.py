@@ -34,7 +34,6 @@ from cozy_runtime.bench import (
     attention_quality,
     attention_speed,
     gemm_speed,
-    ggml_batch_shapes,
     host_calibrate,
     kernel_check,
     kernels_inventory,
@@ -324,7 +323,6 @@ app.entrypoint(attention_speed, accelerator=True)
 app.entrypoint(attention_quality, accelerator=True)
 app.entrypoint(host_calibrate, accelerator=True)
 app.entrypoint(gemm_speed, accelerator=True)
-app.entrypoint(ggml_batch_shapes, accelerator=True)
 app.entrypoint(kernels_inventory, accelerator=True)
 app.entrypoint(kernel_check, accelerator=True)
 app.entrypoint(lm_opening_kernel, accelerator=True)
