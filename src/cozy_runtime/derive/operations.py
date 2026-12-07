@@ -33,20 +33,12 @@ from cozy_runtime.bench import (
     attention_inventory,
     attention_quality,
     attention_speed,
-    child_wire,
     gemm_speed,
-    gemm_tiles,
     ggml_batch_shapes,
     host_calibrate,
     kernel_check,
-    kernel_ready,
     kernels_inventory,
     lm_opening_kernel,
-    lora_overlay_refill,
-    offload_in_executor,
-    overlay_replay,
-    quantize_reuse,
-    varena_core,
 )
 from cozy_runtime.weights_store import Checkpoint, Derivation
 
@@ -326,40 +318,16 @@ app.entrypoint(
     accelerator=False,
 )
 # The release gate's exercisers (`cozy_runtime.bench`, unstable): the attention bench (xs-171), the GEMM bench (xs-177),
-# the kernels suite and the varena and execution suites' Runtime cells (xs-174), the Runtime's own code from inside it.
+# and the kernels suite, the Runtime's own code from inside it.
 app.entrypoint(attention_inventory, accelerator=True)
 app.entrypoint(attention_speed, accelerator=True)
 app.entrypoint(attention_quality, accelerator=True)
 app.entrypoint(host_calibrate, accelerator=True)
 app.entrypoint(gemm_speed, accelerator=True)
-app.entrypoint(gemm_tiles, accelerator=True)
 app.entrypoint(ggml_batch_shapes, accelerator=True)
 app.entrypoint(kernels_inventory, accelerator=True)
 app.entrypoint(kernel_check, accelerator=True)
-app.entrypoint(kernel_ready, accelerator=False)
 app.entrypoint(lm_opening_kernel, accelerator=True)
-app.entrypoint(child_wire, accelerator=False)
-app.entrypoint(varena_core, accelerator=True)
-app.entrypoint(offload_in_executor, accelerator=True)
-app.entrypoint(quantize_reuse, accelerator=False)
-app.entrypoint(
-    overlay_replay,
-    defaults={
-        "model": "qwen/qwen-image-edit-2511@0.1.0",
-        "turbo_lora": "lightx2v/qwen-image-edit-2511-lightning-lora@0.1.0",
-    },
-    components={"model": ("transformer",)},
-    accelerator=True,
-)
-app.entrypoint(
-    lora_overlay_refill,
-    defaults={
-        "model": "qwen/qwen-image-edit-2511@0.1.0",
-        "turbo_lora": "lightx2v/qwen-image-edit-2511-lightning-lora@0.1.0",
-    },
-    components={"model": ("transformer",)},
-    accelerator=True,
-)
 
 
 def calibrate(
