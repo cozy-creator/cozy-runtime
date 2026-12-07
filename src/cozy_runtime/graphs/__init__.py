@@ -523,11 +523,9 @@ class _Recording:
         # mapped (43476403923, 43683255718: SDXL, Klein, Qwen-Image-2, Ideogram 4, Krea 2).
         held += [base for t in held if (base := t._base) is not None]
         held = list({id(t): t for t in held}.values())
-        self.scratch_declined = False
         try:
             vt.pool_scratch(pool.handle, held, owner.device)
         except (RuntimeError, ValueError) as exc:  # An escaped alias: its pool just stays mapped.
-            self.scratch_declined = True
             safeguard("scratch_declined", str(exc))
 
     def output(self) -> object:
@@ -3416,24 +3414,27 @@ def _build(
             recorder.codes[key] = "refused"
             _note(recorder, "refused", why)
         return None
+    held = [t for t in statics if t is not None]
+    held += [
+        t for t in torch.utils._pytree.tree_leaves(outputs[0]) if isinstance(t, torch.Tensor)
+    ]
+    held += seen.read
+    held += [base for t in held if (base := t._base) is not None]
+    try:
+        _check_capture_escaped(module, pool, owner.device, held)
+    except _CaptureEscape:
+        graph.reset()
+        statics.clear()
+        outputs.clear()
+        observed.clear()
+        reads.clear()
+        raise
     entry = _Recording(torch, graph, pool, statics, outputs[0], key, served, owner, seen)
     entry.overlays = overlays
     entry.reads = tuple(
         (weakref.ref(module), name, value, plain) for module, name, value, plain in reads
     )
     reads.clear()
-    if entry.scratch_declined:
-        held = [t for t in entry.inputs if t is not None]
-        held += [
-            t for t in torch.utils._pytree.tree_leaves(entry.outputs) if isinstance(t, torch.Tensor)
-        ]
-        held += [read for read, _ in entry.values]
-        held += [base for t in held if (base := t._base) is not None]
-        try:
-            _check_capture_escaped(module, pool, owner.device, held)
-        except _CaptureEscape:
-            entry.close()
-            raise
     return entry
 
 
